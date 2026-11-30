@@ -2,6 +2,8 @@
 
 2026-11-30 11:08 KST에 공개 저장소와 로컬 GPU/WSL 환경 확인으로 작업을 시작했다. 11:44 KST에 Linux 회귀·시연·HPA 및 의존성 검수를 완료했다. 결과는 [공개 작업 브랜치](https://github.com/eunsu7997/kubellm-ops-public/tree/upgrade/v2.0)와 [Draft PR #4](https://github.com/eunsu7997/kubellm-ops-public/pull/4)에 있다. 새 GPU 실측과 장시간 안정성이 남아 안정 버전은 보류했다.
 
+**후속 검수.** 실제 Alertmanager 전달과 해제, 이미지 검사, GPU 시작 전 점검 및 10분 CPU mock 안정성 결과를 [후속 검수 보고서](FOLLOW-UP-AUDIT.md)에 추가했다.
+
 ## 목적과 기준선
 
 기존 공개 main `7e3f3c1`의 FastAPI Gateway, vLLM·mock 프로파일, Kubernetes 설정과 운영 실험을 기반으로, 요청이 몰리는 환경에서 완료를 정확히 측정하고 제어 정책을 비교할 수 있게 했다. 실제 배포와 과거 GPU 증거의 차이는 [기준선 보고서](00-baseline-audit.md)에 기록했다.
@@ -61,4 +63,4 @@
 
 코드는 [사용자 가이드](USER-GUIDE.md)의 브랜치 checkout, `python -m pytest -q`, `docker compose up -d --build`로 CPU 경로부터 확인한다. 캡스톤은 [3분 시연과 5분 대본](CAPSTONE-DEMO.md), [면접 예상 질문](INTERVIEW-QA.md)을 사용한다.
 
-남은 항목은 현재 vLLM 버전 및 GPU 추론, GPU 포화 측정, K8s GPU overlay 실제 배포, 새 DCGM 시계열, Alertmanager 전달, 이미지 OS 취약점 검사 및 감독형 10/30/60/120분 부하다. GPU runbook과 기존 120분 실패 기록은 유지한다.
+남은 항목은 현재 vLLM 버전 및 GPU 추론, GPU 포화 측정, Kubernetes GPU 배포, 실시간 DCGM 시계열과 실제 GPU의 10/30/60/120분 감독형 부하다. vLLM 이미지의 잔존 취약점도 안정 릴리스를 막는다. GPU runbook과 기존 120분 실패 기록은 유지한다.

@@ -28,4 +28,6 @@
 - FastAPI/Starlette 수정 후보에서 idle SSE 연결 취소 회귀가 생겼다. 명시적 ASGI 수신 감시를 추가한 뒤 실제 TCP 회귀가 통과했다.
 - HPA 준비 중 kubelet 인증서 서명이 포트 포워딩 뒤로 배치돼 TLS 연결이 실패했다. 격리 노드 CSR 주체와 주소를 확인하고 서비스 검사 전에 서명하여 검증을 통과했다.
 
-신규 GPU 및 DCGM 실시간 수집, GPU Kubernetes 배포, Alertmanager 실제 배달, 장시간 안정성, GPU replica 확장은 미검증이다.
+신규 GPU 및 DCGM 실시간 수집, GPU Kubernetes 배포, GPU 장시간 안정성, GPU replica 확장은 미검증이다. CPU mock Alertmanager 실제 배달과 10분 mock 안정성 결과는 [후속 검수 보고서](FOLLOW-UP-AUDIT.md)에 추가했다.
+
+후속 변경의 회귀는 [CI 실행](https://github.com/eunsu7997/kubellm-ops-public/actions/runs/46345746759)에서 387 PASS, 0 FAIL, 1 SKIP이다. GPU 시작 전 점검과 GPU 차트 입력 검증은 호스트에서 별도로 실행했다.

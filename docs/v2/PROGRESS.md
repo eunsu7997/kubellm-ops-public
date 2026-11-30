@@ -16,3 +16,5 @@
 | 14 Git | 공개 작업 브랜치·Draft PR #4. GPU 검증 후 안정 릴리스 재판정 |
 
 검증 실행은 [Actions](https://github.com/eunsu7997/kubellm-ops-public/actions/runs/46342404528)와 [테스트 보고서](TEST-REPORT.md)를 참조한다. 후속 작업은 준비된 GPU 환경의 vLLM 추론, GPU overlay, 포화점과 10/30/60/120분 감독형 부하 검증이다.
+
+후속 점검에서 Alertmanager 실제 전달과 컨테이너 이미지 스캔을 완료했다. Debian 보안 패치를 적용했고 CPU mock의 10분 안정성을 확인했다. 최신 증거와 남은 GPU 조건은 [후속 검수 보고서](FOLLOW-UP-AUDIT.md)에 있다.

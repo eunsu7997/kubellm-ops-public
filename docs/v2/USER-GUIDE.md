@@ -43,6 +43,14 @@ Compose에서 설정을 쓰려면 환경변수를 설정하고 `docker compose -
 
 ## 실제 GPU 경로
 
+실제 GPU 모델을 시작하기 전에 아래 읽기 전용 점검으로 secure Compose 프로필과 Docker 엔진, GPU 여유 메모리를 확인한다. 모델 초기화용 가용 VRAM 기준은 프로필이 설정한 GPU 메모리 비율로 계산한다. 이미 실행 중인 모델로 부하를 시험할 때는 기존 감독기의 실행 중 중단 기준을 사용한다.
+
+```bash
+python scripts/ops/gpu_preflight.py
+```
+
+종료 코드 2이면 출력된 사유를 해소한 뒤 다시 점검한다. 0은 시작 전 점검을 통과했다는 뜻이다. 실제 vLLM 버전, CUDA 응답과 첫 추론은 서빙 런타임에서 확인한다. 작업 브랜치의 GPU 이미지 보안 및 실기동 판정은 [후속 검수 보고서](FOLLOW-UP-AUDIT.md)를 참조한다.
+
 과거 운영 환경의 이미지와 모델 정보는 [GPU 운영 절차](../RUN-LOCAL.md)에 있다. 실제 드라이버, vLLM 버전과 `/metrics`, 모델 revision, 장비 점유를 시작 전에 확인한다. GPU 안전 기준은 기존 80°C 또는 가용 VRAM 512 MiB 미만이다. 모델을 바꾸거나 이전 증거를 덮어쓰지 않고 새 출력 폴더로 기록한다.
 
 ```bash
@@ -51,6 +59,15 @@ python scripts/load-test/supervised_sweep.py --model Qwen/Qwen2.5-0.5B-Instruct 
   --revision 7ae557604adf67be50417f59c2c2f167def9a775 --out results/v2-gpu-dry
 # 승인된 로컬 GPU 서비스에서 동일 플랜에 --execute 추가
 ```
+
+완료된 요청 CSV와 센서 자료를 검산하고 PNG를 만들려면 아래 명령을 사용한다.
+
+```bash
+python -m pip install matplotlib
+python scripts/load-test/plot_gpu_sweep.py --run results/v2-gpu-run --out results/v2-gpu-sweep.png
+```
+
+`--run`에는 `--execute`로 실제 실행하고 결과를 저장한 디렉터리를 지정한다. 완료 측정이 없거나 원시 요청 수가 요약과 다르면 그래프를 생성하지 않는다.
 
 GPU 시연 UI는 포트 18003의 Gateway가 사용 가능할 때 `python -m uvicorn scripts.ops.chat_demo:app --port 18004`로 연다. 장시간 테스트는 [기존 supervised soak](../../scripts/load-test/supervised-soak.py)를 사용한다. 10/30/60/120분은 앞 단계 성공 후에만 별도 디렉터리에서 진행하고, 첫 phase의 warmup 제외와 실제 경과 시간을 기록한다.
 

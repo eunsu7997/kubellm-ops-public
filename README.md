@@ -12,7 +12,7 @@
 
 | 검수 항목 | 자료 |
 | --- | --- |
-| 최종 변경 및 현재 검증 범위 | [최종 보고서](docs/v2/FINAL-REPORT.md) · [체크리스트](docs/v2/FINAL-CHECKLIST.md) |
+| 최종 변경 및 현재 검증 범위 | [최종 보고서](docs/v2/FINAL-REPORT.md) · [후속 검수](docs/v2/FOLLOW-UP-AUDIT.md) · [체크리스트](docs/v2/FINAL-CHECKLIST.md) |
 | 같은 부하에서 네 가지 정책 비교 | [벤치마크 보고서](docs/v2/BENCHMARK-REPORT.md) |
 | 실행·캡스톤 발표 | [사용자 가이드](docs/v2/USER-GUIDE.md) · [시연](docs/v2/CAPSTONE-DEMO.md) |
 

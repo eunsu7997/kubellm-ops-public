@@ -15,4 +15,8 @@
 
 ## 검증 범위
 
-Gateway lock 감사는 명시적 고정 Python 패키지 범위다. 컨테이너 OS 및 vLLM 이미지의 전체 CVE 스캔, 실서버 네트워크 정책 적용, 멀티테넌트 인증·감사 및 Alertmanager 실제 전달은 미검증이다. 비공개 원본, 외부 서비스 노출과 실제 사용자의 GPU 작업에는 변경을 가하지 않았다.
+Gateway lock 감사는 명시적 고정 Python 패키지 범위다. 후속 검수에서 서비스 컨테이너 OS 및 vLLM 이미지에 대한 Trivy 검사를 완료했다. Alertmanager 발화·해제는 CPU mock에서 실제 내부 receiver를 통해 검증했다. 실서버 네트워크 정책 및 멀티테넌트 인증·감사는 미검증이다. 비공개 원본, 외부 서비스 노출과 실제 사용자의 GPU 작업에는 변경을 가하지 않았다.
+
+## 후속 이미지 보안 판정
+
+Gateway, mock, alert-receiver는 Debian 보안 업데이트를 적용했고, 수정 버전이 있는 HIGH·CRITICAL 레코드가 재스캔에서 0이었다. 이미지마다 HIGH 레코드 53건이 남았다. 기존 vLLM 이미지에는 CRITICAL 83건, 공식 0.34.0 후보에는 18건이 남았다. vLLM 이미지의 안정 릴리스 보안 판정은 FAIL이다. [실측 원본과 상세 집계](FOLLOW-UP-AUDIT.md)

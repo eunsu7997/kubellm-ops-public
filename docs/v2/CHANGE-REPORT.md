@@ -50,3 +50,19 @@
 - `REQUEST_TIMEOUT`이 전체 deadline의 기본값으로도 적용된다. 정적 admission과 API 모델 전달 방식은 기본으로 유지된다.
 - 검증용 mock 및 실험용 admission을 런타임 GPU 서버와 구분한다. 실제 GPU 모델 구성은 기존 운영 프로필을 사용한다.
 - `3f99190`은 Windows 작업본 패치 실패 후 커밋 생성이 이어져 생긴 빈 커밋이다. 실제 수정은 `0bbdbca`에 있고 이후 빈 트리 차이를 차단했다.
+
+## 후속 변경 파일
+
+| 파일 | 변경 | 근거 |
+| --- | --- | --- |
+| .github/workflows/operations-validation.yml | 알림 실배달, 이미지 패키지 취약점 분석, 10분 CPU mock 안정성 | Operations validation |
+| scripts/failure-tests/alert-delivery.compose.yml | 운영 설정을 쓰는 별도 CPU mock Compose | firing 및 resolved |
+| scripts/failure-tests/verify_alert_delivery.py | 실제 추론 복구와 webhook 수신 검증 | alert-delivery.json |
+| scripts/ops/gpu_preflight.py | Docker 엔진·GPU 모델 기동 여유 검증 | 호스트 실행 및 단위 테스트 |
+| tests/test_gpu_preflight.py | 메모리 경계값 및 고정 모델 검증 | Linux CI |
+| scripts/load-test/plot_gpu_sweep.py | GPU CSV 원시 분모 검산 및 그래프 생성 | 렌더 fixture와 불일치 차단 확인 |
+| k8s/vllm/deployment.yaml | secure Compose의 모델 revision과 동일하게 고정 | GPU Kustomize 렌더 |
+| gateway/Dockerfile | Debian 베이스와 libzstd 보안 패치 | 이미지 빌드·Trivy |
+| mock-backend/Dockerfile | Debian 베이스와 libzstd 보안 패치 | 이미지 빌드·Trivy |
+
+[후속 단계별 판정과 증거](FOLLOW-UP-AUDIT.md)

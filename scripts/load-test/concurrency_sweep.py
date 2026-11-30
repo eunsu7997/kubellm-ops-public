@@ -31,7 +31,7 @@ PROMPT = "Explain in three sentences why GPU memory limits LLM batch size."
 class Result:
     level: int
     index: int
-    status: str  # success | http_<code> | transport_error | incomplete | invalid_sse
+    status: str  # success | http_<code> | transport_error | incomplete | invalid_sse | deadline_exceeded
     ttft_s: float | None
     e2e_s: float
     chunks: int
@@ -96,7 +96,7 @@ async def _one(client, url: str, body: dict, level: int, index: int, timeout: fl
     chunks = 0
     done = False
     try:
-        async with client.stream("POST", url, json=body, timeout=timeout) as resp:
+        async with asyncio.timeout(timeout), client.stream("POST", url, json=body, timeout=timeout) as resp:
             if resp.status_code != 200:
                 await resp.aread()
                 return Result(level, index, f"http_{resp.status_code}", None, time.perf_counter() - start, 0)
@@ -120,6 +120,8 @@ async def _one(client, url: str, body: dict, level: int, index: int, timeout: fl
                 if ttft is None:
                     ttft = time.perf_counter() - start
                 chunks += 1
+    except TimeoutError:
+        return Result(level, index, "deadline_exceeded", ttft, time.perf_counter() - start, chunks)
     except httpx.HTTPError:
         return Result(level, index, "transport_error", ttft, time.perf_counter() - start, chunks)
     status = "success" if done and chunks else "incomplete"
@@ -161,7 +163,7 @@ def main(argv=None) -> int:
     ap.add_argument("--levels", type=parse_levels, default=parse_levels("1,2,4,8,16"))
     ap.add_argument("--requests-per-level", type=int, default=32)
     ap.add_argument("--max-tokens", type=int, default=128)
-    ap.add_argument("--timeout", type=float, default=60)
+    ap.add_argument("--timeout", type=float, default=60, help="total request deadline in seconds")
     ap.add_argument("--cooldown", type=float, default=5, help="seconds between levels")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--execute", action="store_true", help="actually send requests")

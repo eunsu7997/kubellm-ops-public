@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, Node 24
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6, Node 24
         with:
@@ -28,7 +29,7 @@ jobs:
         run: ruff check .
 
       - name: pytest
-        run: pytest -q
+        run: pytest -q --junitxml=.runtime/pytest.xml
 
       - name: Validate YAML syntax (k8s manifests, monitoring configs, compose)
         run: |
@@ -51,6 +52,32 @@ jobs:
         run: |
           kubectl kustomize k8s/ > /dev/null
           kubectl kustomize k8s/overlays/gpu > /dev/null
+
+      - name: Test Prometheus rules
+        run: |
+          docker run --rm --network none -v "$PWD/monitoring/operations:/rules:ro" -w /rules \
+            --entrypoint /bin/promtool prom/prometheus:v2.55.1 test rules alerts.test.yml
+
+      - name: Build Gateway and mock images
+        run: |
+          docker build -t kubellm-ops-gateway:ci ./gateway
+          docker build -t kubellm-ops-mock:ci ./mock-backend
+
+      - name: Compare CPU mock against public baseline
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/kubellm-baseline" 7e3f3c130b8c67d76295f3849b699d495df1cb15
+          python scripts/load-test/compare_v2_mock.py \
+            --baseline-root "$RUNNER_TEMP/kubellm-baseline" --out .runtime/v2-mock
+
+      - name: Upload validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kubellm-v2-validation
+          path: |
+            .runtime/pytest.xml
+            .runtime/v2-mock/
+          if-no-files-found: warn
 
   # GPU/Kubernetes가 필요한 검증(Docker build, kubectl apply, vLLM 실행 등)은 GitHub-hosted
   # runner에 GPU와 클러스터가 없어 여기서 돌리지 않는다. 검증 범위는 README의 "검증 범위" 표에,

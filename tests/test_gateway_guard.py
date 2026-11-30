@@ -13,7 +13,10 @@ BUSY = Pressure(running=3, waiting=2, kv_ratio=0.9)
 
 def test_archived_vllm_gauges_parse():
     archive = Path("evidence/gpu-vllm-local/retry-20261011/06_vllm-metrics.txt")
-    pressure = parse_pressure(archive.read_text(encoding="utf-8-sig"))
+    capture = archive.read_text(encoding="utf-8-sig")
+    # The archived command records the method, URL and status before the response body.
+    response_body = capture[capture.index("# HELP "):]
+    pressure = parse_pressure(response_body)
     assert 0 <= pressure.kv_ratio <= 1
     assert pressure.running >= 0
     assert pressure.waiting >= 0

@@ -21,12 +21,22 @@ class Settings:
     readiness_mode: str = os.environ.get("READINESS_MODE", "local")
     readiness_timeout: float = float(os.environ.get("READINESS_TIMEOUT", "2"))
     readiness_cache_seconds: float = float(os.environ.get("READINESS_CACHE_SECONDS", "5"))
+    # 0 uses REQUEST_TIMEOUT as the end-to-end Gateway deadline.
+    request_deadline: float = float(os.environ.get("GATEWAY_REQUEST_DEADLINE", "0"))
+    max_request_bytes: int = int(os.environ.get("GATEWAY_MAX_REQUEST_BYTES", "0"))
+    max_output_tokens: int = int(os.environ.get("GATEWAY_MAX_OUTPUT_TOKENS", "0"))
     # Opt-in admission: 0 disables the limit. When set, requests beyond this many in-flight
     # chat completions get 429 with Retry-After instead of queueing inside vLLM.
     max_inflight: int = int(os.environ.get("GATEWAY_MAX_INFLIGHT", "0"))
     retry_after_seconds: int = int(os.environ.get("GATEWAY_RETRY_AFTER_SECONDS", "1"))
 
     def __post_init__(self):
+        if not math.isfinite(self.request_timeout) or self.request_timeout <= 0:
+            raise ValueError("REQUEST_TIMEOUT must be positive and finite")
+        if not math.isfinite(self.request_deadline) or self.request_deadline < 0:
+            raise ValueError("GATEWAY_REQUEST_DEADLINE must be nonnegative and finite")
+        if min(self.max_request_bytes, self.max_output_tokens) < 0:
+            raise ValueError("Gateway request limits must be nonnegative (0 disables a limit)")
         if self.readiness_mode not in {"local", "backend", "inference"}:
             raise ValueError("READINESS_MODE must be local, backend or inference")
         if not math.isfinite(self.readiness_timeout) or not 0 < self.readiness_timeout <= 10:

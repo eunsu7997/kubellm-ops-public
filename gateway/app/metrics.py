@@ -62,6 +62,17 @@ TIME_TO_FIRST_CHUNK = Histogram(
     buckets=LATENCY_BUCKETS,
 )
 
+TIME_TO_FIRST_DELTA = Histogram(
+    "gateway_time_to_first_generated_delta_seconds",
+    "Elapsed time to first generated content, reasoning or tool-call delta at the Gateway",
+    buckets=LATENCY_BUCKETS,
+)
+STREAM_FAILURES = Counter(
+    "gateway_stream_failures_total",
+    "Failed SSE streams after response headers, by classification",
+    ["reason"],
+)
+
 READINESS_ENABLED = Gauge(
     "gateway_backend_readiness_enabled", "1 when backend/inference readiness is enabled, otherwise 0",
 )
@@ -95,6 +106,8 @@ __all__ = [
     "CLIENT_DISCONNECT_COUNT",
     "REQUEST_LATENCY",
     "TIME_TO_FIRST_CHUNK",
+    "TIME_TO_FIRST_DELTA",
+    "STREAM_FAILURES",
     "REQUEST_DURATION",
     "INFLIGHT",
     "ADMISSION_REJECTED",

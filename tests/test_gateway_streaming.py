@@ -4,6 +4,7 @@
 Gateway의 _http_client 자리에 끼워 넣는다.
 """
 import asyncio
+import dataclasses
 import json
 import time
 
@@ -214,17 +215,20 @@ def test_stream_generator_closed_early_counts_client_disconnect(gateway_module):
     assert _metric("gateway_requests_success_total") == success_before
 
 
-def test_stream_empty_body_counts_success_without_ttfc(client, gateway_module, monkeypatch):
+def test_stream_empty_body_counts_failure_without_ttfc(client, gateway_module, monkeypatch):
     monkeypatch.setattr(gateway_module, "_http_client", _mock_client(lambda request: _sse_response([])))
     ttfc_before = _metric("gateway_time_to_first_chunk_seconds_count")
     success_before = _metric("gateway_requests_success_total")
 
+    labels = {"reason": "no_generated_delta"}
+    errors_before = _metric("gateway_stream_failures_total", labels)
     resp = _post(client, True)
 
     assert resp.status_code == 200
     assert resp.content == b""
     assert _metric("gateway_time_to_first_chunk_seconds_count") == ttfc_before
-    assert _metric("gateway_requests_success_total") == success_before + 1
+    assert _metric("gateway_requests_success_total") == success_before
+    assert _metric("gateway_stream_failures_total", labels) == errors_before + 1
 
 
 def test_stream_false_keeps_json_response(client, gateway_module, monkeypatch):
@@ -413,5 +417,93 @@ def test_outcome_client_disconnect_via_streaming_response_closes_backend_once(ga
     assert sent[0]["type"] == "http.response.start"
     assert sent[0]["status"] == 200
     assert b"".join(bodies) == SSE_CHUNKS[0]
+    assert stream.close_count == 1
+    assert _outcome_deltas(before) == {"success": 0, "stream_error": 0, "disconnect": 1, "latency": 1}
+
+
+@pytest.mark.parametrize(("chunks", "reason"), [
+    (SSE_CHUNKS[:3], "missing_done"),
+    ([SSE_CHUNKS[0], SSE_CHUNKS[-1]], "no_generated_delta"),
+    ([b"data: {broken}\n\n"], "invalid_event"),
+    ([*SSE_CHUNKS, SSE_CHUNKS[1]], "data_after_done"),
+    ([*SSE_CHUNKS[:3], b"data: [DONE]\n"], "missing_done"),
+])
+def test_sse_protocol_failures(client, gateway_module, monkeypatch, chunks, reason):
+    monkeypatch.setattr(gateway_module, "_http_client", _mock_client(lambda request: _sse_response(chunks)))
+    labels = {"reason": reason}
+    before = _metric("gateway_stream_failures_total", labels)
+    assert _post(client, True).status_code == 200
+    assert _metric("gateway_stream_failures_total", labels) == before + 1
+    assert gateway_module._inflight == 0
+
+
+def test_fragmented_sse_only_observes_generated_delta(client, gateway_module, monkeypatch):
+    original = b"\r\n".join((
+        b": keepalive", b"", b'data: {"choices":[{"delta":{"role":"assistant"}}]}', b"",
+        'data: {"choices":[{"delta":{"content":"한"}}]}'.encode(), b"", b"data: [DONE]", b"", b"",
+    ))
+    chunks = [bytes([byte]) for byte in original]
+    monkeypatch.setattr(gateway_module, "_http_client", _mock_client(lambda request: _sse_response(chunks)))
+    metric = "gateway_time_to_first_generated_delta_seconds_count"
+    before = _metric(metric)
+    resp = _post(client, True)
+    assert resp.content == original
+    assert len(resp.headers["x-request-id"]) == 32
+    assert _metric(metric) == before + 1
+
+
+def test_total_deadline_expires_even_when_backend_keeps_yielding(client, gateway_module, monkeypatch):
+    sends = 0
+
+    async def trickle():
+        for _ in range(200):
+            yield SSE_CHUNKS[1]
+            await asyncio.sleep(0.015)
+
+    def handle(request):
+        nonlocal sends
+        sends += 1
+        return httpx.Response(200, content=trickle())
+
+    monkeypatch.setattr(gateway_module, "_http_client", _mock_client(handle))
+    monkeypatch.setattr(gateway_module, "settings", dataclasses.replace(gateway_module.settings, request_deadline=0.1))
+    labels = {"reason": "timeout"}
+    before = _metric("gateway_stream_failures_total", labels)
+    response = _post(client, True)
+    assert response.status_code == 200
+    assert 0 < len(response.content) < len(SSE_CHUNKS[1]) * 200
+    assert _metric("gateway_stream_failures_total", labels) == before + 1
+    assert gateway_module._inflight == 0
+    assert sends == 1
+
+
+def test_total_deadline_before_upstream_headers_returns_504(client, gateway_module, monkeypatch):
+    async def handle(request):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(gateway_module, "_http_client", _mock_client(handle))
+    monkeypatch.setattr(gateway_module, "settings", dataclasses.replace(gateway_module.settings, request_deadline=0.05))
+    assert _post(client, True).status_code == 504
+    assert _post(client, False).status_code == 504
+    assert gateway_module._inflight == 0
+
+
+def test_gateway_closes_backend_if_client_disconnects_before_first_read(gateway_module):
+    stream = TrackedStream(SSE_CHUNKS)
+    before = _outcome_snapshot()
+
+    async def scenario():
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            await asyncio.sleep(0)
+
+        async with _tracked_backend(stream) as backend:
+            body = {"messages": [], "stream": True}
+            response = await gateway_module._stream_chat_completions(backend, body, BACKEND_URL, time.perf_counter())
+            await response({"type": "http"}, receive, send)
+
+    asyncio.run(scenario())
     assert stream.close_count == 1
     assert _outcome_deltas(before) == {"success": 0, "stream_error": 0, "disconnect": 1, "latency": 1}

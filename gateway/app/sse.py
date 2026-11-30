@@ -3,6 +3,9 @@
 import json
 import re
 
+import anyio
+from starlette.responses import StreamingResponse
+
 LINE_END = re.compile(rb"\r\n|\r|\n")
 MAX_EVENT_BYTES = 1024 * 1024
 GENERATED_FIELDS = ("content", "reasoning_content", "reasoning")
@@ -92,3 +95,20 @@ class CompletionEvents:
         if self._data or self._line:
             return "unfinished_event"
         return None
+
+
+class DisconnectAwareStreamingResponse(StreamingResponse):
+    # Watch receive even when the upstream is idle and cannot trigger a send error.
+    async def __call__(self, scope, receive, send):
+        async with anyio.create_task_group() as tasks:
+            async def transmit():
+                try:
+                    await self.stream_response(send)
+                finally:
+                    tasks.cancel_scope.cancel()
+
+            tasks.start_soon(transmit)
+            await self.listen_for_disconnect(receive)
+            tasks.cancel_scope.cancel()
+        if self.background is not None:
+            await self.background()

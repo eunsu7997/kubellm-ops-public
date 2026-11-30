@@ -16,7 +16,7 @@ from uuid import uuid4
 import anyio
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -47,7 +47,7 @@ from .metrics import (
     generate_metrics,
 )
 from .priority_queue import AdmissionRejected, PriorityQueue, trusted_priority
-from .sse import CompletionEvents
+from .sse import CompletionEvents, DisconnectAwareStreamingResponse
 
 logger = logging.getLogger("gateway")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -374,7 +374,7 @@ class _DownstreamTimeout(Exception):
     pass
 
 
-class _ManagedStreamingResponse(StreamingResponse):
+class _ManagedStreamingResponse(DisconnectAwareStreamingResponse):
     def __init__(self, response, url, start, slot, deadline):
         self.backend = response
         self.slot = slot

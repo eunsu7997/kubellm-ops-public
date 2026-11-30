@@ -88,6 +88,15 @@ jobs:
             -u "admin:$KUBELLM_GRAFANA_PASSWORD" 'http://127.0.0.1:3000/api/search?tag=v2' \
             | python -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows)==5, rows; print("GRAFANA_DASHBOARDS", len(rows))'
 
+          for attempt in {1..15}; do
+            if curl -fsS --get --data-urlencode 'query=up{job="gateway"}' http://127.0.0.1:9090/api/v1/query \
+                | jq -e 'any(.data.result[]; .value[1] == "1")' > /dev/null; then
+              echo "PROMETHEUS_GATEWAY_UP 1"
+              break
+            fi
+            [ "$attempt" -lt 15 ]
+            sleep 2
+          done
           KUBELLM_CHAT_MODE=mock python -m uvicorn scripts.ops.chat_demo:app --port 18004 > .runtime/mock-demo.log 2>&1 &
           demo_pid=$!
           curl --silent --show-error --fail --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18004/ > /dev/null
@@ -132,12 +141,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, Node 24
         with:
           persist-credentials: false
-      - name: Deploy CPU mock to disposable kind cluster and verify Pod recovery
+      - name: Deploy CPU mock to disposable kind cluster and verify Pod recovery and CPU autoscaling
         run: |
           go install sigs.k8s.io/kind@v0.27.0
           kind="$(go env GOPATH)/bin/kind"
           trap '"$kind" delete cluster --name kubellm-v2-ci' EXIT
-          "$kind" create cluster --name kubellm-v2-ci --wait 120s
+          "$kind" create cluster --name kubellm-v2-ci --config .github/kind-v2-ci.yaml --wait 120s
           docker build -t kubellm-ops-gateway:local ./gateway
           docker build -t kubellm-ops-mock-backend:local ./mock-backend
           "$kind" load docker-image --name kubellm-v2-ci kubellm-ops-gateway:local kubellm-ops-mock-backend:local
@@ -166,3 +175,45 @@ jobs:
           kubectl -n kubellm-ops rollout status deployment/gateway --timeout=120s
           infer
           echo "KIND_MOCK_RECOVERY_S $(( $(date +%s) - started ))"
+
+          node=kubellm-v2-ci-control-plane
+          node_ip="$(kubectl get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
+          csr=""
+          for _ in {1..30}; do
+            csr="$(kubectl get csr -o json | jq -r --arg node "system:node:$node" \
+              '.items[] | select(.spec.signerName=="kubernetes.io/kubelet-serving" and .spec.username==$node) | .metadata.name' \
+              | head -n 1)"
+            [ -z "$csr" ] || break
+            sleep 1
+          done
+          [ -n "$csr" ]
+          csr_text="$(kubectl get csr "$csr" -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text)"
+          grep -F "DNS:$node" <<< "$csr_text"
+          grep -F "IP Address:$node_ip" <<< "$csr_text"
+          kubectl certificate approve "$csr"
+          kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml
+          kubectl -n kube-system patch deploy metrics-server --type=json \
+            -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-certificate-authority=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"}]'
+          kubectl wait --for=condition=Available apiservice/v1beta1.metrics.k8s.io --timeout=150s
+          kubectl apply -k k8s/overlays/mock-autoscale
+          for pod in $(kubectl -n kubellm-ops get pod -l app=gateway -o name); do
+            kubectl -n kubellm-ops exec "$pod" -- python -c \
+              'import time; deadline = time.monotonic() + 85; exec("while time.monotonic() < deadline:\n pass")' &
+          done
+          scaled=""
+          for _ in {1..45}; do
+            hpa_desired="$(kubectl -n kubellm-ops get hpa gateway -o jsonpath='{.status.desiredReplicas}')"
+            gateway_ready="$(kubectl -n kubellm-ops get deploy gateway -o jsonpath='{.status.readyReplicas}')"
+            if [ "${hpa_desired:-0}" -ge 3 ] && [ "${gateway_ready:-0}" -ge 3 ]; then
+              scaled="$gateway_ready"
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$scaled" ]; then
+            kubectl -n kubellm-ops describe hpa gateway
+            kubectl -n kube-system logs deploy/metrics-server --tail=30
+            exit 1
+          fi
+          infer
+          echo "KIND_MOCK_HPA_READY_REPLICAS $scaled"

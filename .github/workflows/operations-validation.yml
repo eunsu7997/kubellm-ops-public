@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: [service-images, vllm-image]
+        scope: [service-images, vllm-image, vllm-candidate]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -88,6 +88,12 @@ jobs:
           test -n "$image"
           trivy image --image-src remote --platform linux/amd64 --scanners vuln --pkg-types os,library \
             --timeout 9m --exit-code 0 -f json -o .runtime/image-audit/vllm.json "$image"
+      - name: Scan the official vLLM 0.34.0 candidate without deploying it
+        if: matrix.scope == 'vllm-candidate'
+        shell: bash
+        run: |
+          trivy image --image-src remote --platform linux/amd64 --scanners vuln --pkg-types os,library \
+            --timeout 9m --exit-code 0 -f json -o .runtime/image-audit/vllm-candidate.json vllm/vllm-openai:v0.34.0
       - name: Count findings in each completed report
         if: always()
         shell: bash
@@ -103,12 +109,19 @@ jobs:
               result = {
                   "image": path.stem,
                   "results": len(document["Results"]),
+                  "artifact": document.get("ArtifactName"),
+                  "image_id": document.get("Metadata", {}).get("ImageID"),
+                  "repo_digests": document.get("Metadata", {}).get("RepoDigests"),
                   "severity": dict(Counter(v["Severity"] for v in findings)),
                   "high_critical_with_fix_records": sum(
                       bool(v.get("FixedVersion")) and v["Severity"] in {"HIGH", "CRITICAL"} for v in findings
                   ),
               }
               print("IMAGE_AUDIT " + json.dumps(result))
+              if path.stem in {"gateway", "mock", "alert-receiver"}:
+                  fixes = [{key: v.get(key) for key in ("VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion")}
+                           for v in findings if v.get("FixedVersion") and v["Severity"] in {"HIGH", "CRITICAL"}]
+                  print("IMAGE_PATCHABLE " + json.dumps({"image": path.stem, "findings": fixes}))
           PY
       - name: Upload detailed image reports
         if: always()

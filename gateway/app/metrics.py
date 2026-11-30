@@ -73,6 +73,14 @@ STREAM_FAILURES = Counter(
     ["reason"],
 )
 
+GUARD_ENABLED = Gauge("gateway_guard_enabled", "1 when adaptive admission is enabled")
+GUARD_LIMIT = Gauge("gateway_guard_limit", "Current per-process adaptive concurrency limit")
+GUARD_TELEMETRY = Gauge("gateway_guard_telemetry_available", "1 when vLLM pressure telemetry is fresh")
+GUARD_STATE = Gauge("gateway_guard_state", "Active adaptive controller state", ["state"])
+GUARD_OBSERVED = Gauge("gateway_guard_observed", "Last sampled vLLM pressure; check freshness", ["signal"])
+GUARD_DECISIONS = Counter("gateway_guard_decisions_total", "Change of adaptive decision", ["reason"])
+GUARD_TRANSITIONS = Counter("gateway_guard_transitions_total", "Adaptive state transitions", ["previous", "state"])
+
 READINESS_ENABLED = Gauge(
     "gateway_backend_readiness_enabled", "1 when backend/inference readiness is enabled, otherwise 0",
 )

@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from .admission import Guard, poll_pressure
 from .config import settings
 from .metrics import (
     ADMISSION_REJECTED,
@@ -28,6 +29,7 @@ from .metrics import (
     CLIENT_DISCONNECT_COUNT,
     CONTENT_TYPE_LATEST,
     ERROR_COUNT,
+    GUARD_ENABLED,
     INFLIGHT,
     READINESS_CACHE_HITS,
     READINESS_CHECKS,
@@ -54,6 +56,7 @@ _readiness_lock: asyncio.Lock | None = None
 _readiness_until = 0.0
 _backend_ready = False
 _inflight = 0
+_guard: Guard | None = None
 _request_id: ContextVar[str] = ContextVar("request_id", default="-")
 
 
@@ -99,7 +102,8 @@ class _Slot:
 def _try_admit() -> _Slot | None:
     """Single event loop, so a plain counter is enough. Returns None when the opt-in limit is full."""
     global _inflight
-    if settings.max_inflight > 0 and _inflight >= settings.max_inflight:
+    limit = _guard.active_limit() if _guard is not None else settings.max_inflight
+    if limit > 0 and _inflight >= limit:
         return None
     _inflight += 1
     INFLIGHT.set(_inflight)
@@ -111,6 +115,8 @@ def _observe(start: float, outcome: str, stream: bool, *, legacy: bool = True):
     if legacy:
         REQUEST_LATENCY.observe(elapsed)
     REQUEST_DURATION.labels(outcome=outcome, stream=str(stream).lower()).observe(elapsed)
+    if _guard is not None:
+        _guard.observe(outcome)
     logger.info(
         "event=chat_complete request_id=%s outcome=%s stream=%s elapsed_ms=%.1f",
         _request_id.get(), outcome, stream, elapsed * 1000,
@@ -119,13 +125,21 @@ def _observe(start: float, outcome: str, stream: bool, *, legacy: bool = True):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _http_client, _ready, _readiness_lock, _readiness_until, _backend_ready
-    _http_client = httpx.AsyncClient(timeout=settings.request_timeout)
+    global _http_client, _ready, _readiness_lock, _readiness_until, _backend_ready, _guard
+    client = httpx.AsyncClient(timeout=settings.request_timeout)
+    _http_client = client
     _readiness_lock = asyncio.Lock()
     _readiness_until = 0.0
     _backend_ready = False
     READINESS_ENABLED.set(int(settings.readiness_mode != "local"))
     BACKEND_READY.set(-1)
+    _guard = Guard(settings) if settings.guard_enabled else None
+    GUARD_ENABLED.set(int(_guard is not None))
+    poll = None
+    if _guard is not None:
+        poll = asyncio.create_task(
+            poll_pressure(_http_client, f"{settings.vllm_base_url}/metrics", _guard, lambda: None)
+        )
     _ready = True
     logger.info(
         "gateway startup complete backend=%s model=%s timeout=%.1fs",
@@ -133,11 +147,18 @@ async def lifespan(app: FastAPI):
         settings.model_name,
         settings.request_timeout,
     )
-    yield
-    _ready = False
-    if _http_client is not None:
-        await _http_client.aclose()
-    logger.info("gateway shutdown complete")
+    try:
+        yield
+    finally:
+        _ready = False
+        if poll is not None:
+            poll.cancel()
+            await asyncio.gather(poll, return_exceptions=True)
+        _guard = None
+        GUARD_ENABLED.set(0)
+        await client.aclose()
+        _http_client = None
+        logger.info("gateway shutdown complete")
 
 
 app = FastAPI(title="KubeLLM-Ops Gateway", lifespan=lifespan)
@@ -417,7 +438,10 @@ async def _relay_stream(
                 TIME_TO_FIRST_CHUNK.observe(time.perf_counter() - start)
                 first_chunk = False
             if events.feed(chunk):
-                TIME_TO_FIRST_DELTA.observe(time.perf_counter() - start)
+                elapsed = time.perf_counter() - start
+                TIME_TO_FIRST_DELTA.observe(elapsed)
+                if _guard is not None:
+                    _guard.observe_delta(elapsed)
             yield chunk
             if events.error:
                 reason = events.error

@@ -35,10 +35,12 @@ spec:
           # 저장된 시작 실패: cuda>=13.0 요구. CUDA 13을 지원하는 호스트 드라이버와
           # NVIDIA 컨테이너 런타임/device plugin 필요. 드라이버 설치·변경은 수행하지 않음.
           # Qwen 및 메모리 옵션은 Docker 증거와 일치하지만 Kubernetes 실행은 NOT VERIFIED.
-          # 모델 revision은 미고정이며 저장된 증거에서 정확한 revision을 확인할 수 없음.
+          # 신규 검증의 모델 revision은 현재 secure Compose와 일치시킨다.
           args:
             - "--model"
             - "Qwen/Qwen2.5-0.5B-Instruct"
+            - "--revision"
+            - "7ae557604adf67be50417f59c2c2f167def9a775"
             - "--gpu-memory-utilization"
             - "0.4"
             - "--max-model-len"

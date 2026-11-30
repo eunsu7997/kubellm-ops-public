@@ -73,16 +73,24 @@ jobs:
       - name: Validate local process failure and recovery
         run: python scripts/failure-tests/scenario2_backend_unavailable.py
 
-      - name: Verify dashboard provisioning
+      - name: Verify dashboard provisioning and capture mock demo
         run: |
           export KUBELLM_GRAFANA_PASSWORD="$(openssl rand -hex 24)"
-          trap 'docker compose down -v' EXIT
+          trap '[ -z "$demo_pid" ] || kill "$demo_pid"; docker compose down -v' EXIT
+          demo_pid=""
           docker compose up -d --build
           curl --silent --show-error --fail --retry 30 --retry-delay 1 --retry-all-errors \
             http://127.0.0.1:3000/api/health > /dev/null
           curl --silent --show-error --fail --retry 15 --retry-delay 1 --retry-all-errors \
             -u "admin:$KUBELLM_GRAFANA_PASSWORD" 'http://127.0.0.1:3000/api/search?tag=v2' \
             | python -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows)==5, rows; print("GRAFANA_DASHBOARDS", len(rows))'
+
+          KUBELLM_CHAT_MODE=mock python -m uvicorn scripts.ops.chat_demo:app --port 18004 > .runtime/mock-demo.log 2>&1 &
+          demo_pid=$!
+          curl --silent --show-error --fail --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18004/ > /dev/null
+          npm install --prefix "$RUNNER_TEMP/kubellm-browser" --ignore-scripts playwright@1.56.1
+          CHROME_PATH="$(command -v google-chrome)" NODE_PATH="$RUNNER_TEMP/kubellm-browser/node_modules" \
+            node .github/scripts/capture_mock_demo.cjs
 
       - name: Audit locked Gateway Python dependencies
         continue-on-error: true

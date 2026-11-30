@@ -35,6 +35,7 @@ class Result:
     ttft_s: float | None
     e2e_s: float
     chunks: int
+    completion_tokens: int | None = None
 
 
 def percentile(values: list[float], q: float) -> float | None:
@@ -51,6 +52,9 @@ def summarize(level: int, results: list[Result], wall_s: float) -> dict:
     ttft = [r.ttft_s for r in ok if r.ttft_s is not None]
     e2e = [r.e2e_s for r in ok]
     scheduled = len(results)
+    usage = [result.completion_tokens for result in ok if result.completion_tokens is not None]
+    tpot = [(r.e2e_s - r.ttft_s) / (r.completion_tokens - 1) for r in ok
+            if r.ttft_s is not None and r.completion_tokens is not None and r.completion_tokens > 1]
     return {
         "concurrency": level,
         "scheduled": scheduled,
@@ -58,10 +62,14 @@ def summarize(level: int, results: list[Result], wall_s: float) -> dict:
         "error_rate": (scheduled - len(ok)) / scheduled if scheduled else None,
         "throughput_rps": len(ok) / wall_s if wall_s > 0 else None,
         "chunks_per_s": sum(r.chunks for r in ok) / wall_s if wall_s > 0 else None,
+        "usage_observed": len(usage),
+        "completion_tokens_per_s": sum(usage) / wall_s if usage and len(usage) == len(ok) and wall_s > 0 else None,
+        "tpot_e2e_approx_p50_s": percentile(tpot, 50),
         "ttft_p50_s": percentile(ttft, 50),
         "ttft_p95_s": percentile(ttft, 95),
         "ttft_p99_s": percentile(ttft, 99),
         "e2e_p50_s": percentile(e2e, 50),
+        "e2e_p95_s": percentile(e2e, 95),
         "e2e_p99_s": percentile(e2e, 99),
         "wall_s": wall_s,
     }
@@ -95,6 +103,7 @@ async def _one(client, url: str, body: dict, level: int, index: int, timeout: fl
     ttft = None
     chunks = 0
     done = False
+    tokens = None
     try:
         async with asyncio.timeout(timeout), client.stream("POST", url, json=body, timeout=timeout) as resp:
             if resp.status_code != 200:
@@ -109,6 +118,10 @@ async def _one(client, url: str, body: dict, level: int, index: int, timeout: fl
                     break
                 try:
                     event = json.loads(payload)
+                    usage = event.get("usage") if isinstance(event, dict) else None
+                    count = usage.get("completion_tokens") if isinstance(usage, dict) else None
+                    if type(count) is int and count >= 0:
+                        tokens = count
                     choices = event["choices"]
                     if not isinstance(choices, list):
                         raise ValueError("choices must be a list")
@@ -125,14 +138,17 @@ async def _one(client, url: str, body: dict, level: int, index: int, timeout: fl
     except httpx.HTTPError:
         return Result(level, index, "transport_error", ttft, time.perf_counter() - start, chunks)
     status = "success" if done and chunks else "incomplete"
-    return Result(level, index, status, ttft, time.perf_counter() - start, chunks)
+    return Result(level, index, status, ttft, time.perf_counter() - start, chunks, tokens)
 
 
-async def run_level(base_url: str, model: str, level: int, total: int, max_tokens: int, timeout: float):
+async def run_level(
+    base_url: str, model: str, level: int, total: int, max_tokens: int, timeout: float, *, on_result=None,
+):
     import httpx
 
     url = f"{base_url.rstrip('/')}/v1/chat/completions"
     body = {"model": model, "stream": True, "max_tokens": max_tokens, "temperature": 0,
+            "stream_options": {"include_usage": True},
             "messages": [{"role": "user", "content": PROMPT}]}
     queue = list(range(total))
     results: list[Result] = []
@@ -141,7 +157,10 @@ async def run_level(base_url: str, model: str, level: int, total: int, max_token
         async def worker():
             while queue:
                 index = queue.pop()
-                results.append(await _one(client, url, body, level, index, timeout))
+                result = await _one(client, url, body, level, index, timeout)
+                results.append(result)
+                if on_result is not None:
+                    on_result(result)
 
         start = time.perf_counter()
         await asyncio.gather(*(worker() for _ in range(level)))
@@ -166,8 +185,12 @@ def main(argv=None) -> int:
     ap.add_argument("--timeout", type=float, default=60, help="total request deadline in seconds")
     ap.add_argument("--cooldown", type=float, default=5, help="seconds between levels")
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--warmup-requests", type=int, default=0)
+    ap.add_argument("--progress-jsonl", type=Path, help="exclusive, append-only request journal for supervision")
     ap.add_argument("--execute", action="store_true", help="actually send requests")
     args = ap.parse_args(argv)
+    if not 0 <= args.warmup_requests <= 64:
+        ap.error("warmup count must be within 0..64")
     if args.requests_per_level < 1 or args.max_tokens < 1:
         ap.error("requests-per-level and max-tokens must be positive")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -176,7 +199,8 @@ def main(argv=None) -> int:
         ap.error("cooldown must be finite and non-negative")
 
     plan = {"base_url": args.base_url, "model": args.model, "levels": args.levels,
-            "requests_per_level": args.requests_per_level, "max_tokens": args.max_tokens}
+            "requests_per_level": args.requests_per_level, "max_tokens": args.max_tokens,
+            "warmup_requests": args.warmup_requests}
     print(json.dumps({"plan": plan}, ensure_ascii=False))
     if not args.execute:
         print("dry run: add --execute to send requests")
@@ -189,18 +213,37 @@ def main(argv=None) -> int:
             ap.error(f"output already exists: {args.out}")
 
     summaries, rows = [], []
-    for i, level in enumerate(args.levels):
-        if i:
-            time.sleep(args.cooldown)
-        results, wall = asyncio.run(run_level(args.base_url, args.model, level,
-                                              args.requests_per_level, args.max_tokens, args.timeout))
-        summary = summarize(level, results, wall)
-        summaries.append(summary)
-        rows.extend(asdict(r) for r in results)
-        print(json.dumps(summary))
-        if summary["error_rate"] and summary["error_rate"] > 0.5:
-            print("stopping: more than half of the requests failed at this level")
-            break
+    progress = args.progress_jsonl.open("x", encoding="utf-8") if args.progress_jsonl else None
+
+    def journal(result):
+        if progress is not None:
+            record = {"request_id": result.level * args.requests_per_level + result.index,
+                      "category": result.status, **asdict(result)}
+            progress.write(json.dumps(record) + "\n")
+            progress.flush()
+
+    try:
+        if args.warmup_requests:
+            warmup, _ = asyncio.run(run_level(args.base_url, args.model, 1, args.warmup_requests,
+                                               args.max_tokens, args.timeout))
+            if any(result.status != "success" for result in warmup):
+                print("stopping: warmup request failed")
+                return 1
+        for i, level in enumerate(args.levels):
+            if i:
+                time.sleep(args.cooldown)
+            results, wall = asyncio.run(run_level(args.base_url, args.model, level, args.requests_per_level,
+                                                  args.max_tokens, args.timeout, on_result=journal))
+            summary = summarize(level, results, wall)
+            summaries.append(summary)
+            rows.extend(asdict(r) for r in results)
+            print(json.dumps(summary))
+            if summary["error_rate"] and summary["error_rate"] > 0.5:
+                print("stopping: more than half of the requests failed at this level")
+                break
+    finally:
+        if progress is not None:
+            progress.close()
 
     report = {"plan": plan, "levels": summaries, "knee_concurrency": find_knee(summaries)}
     print(json.dumps({"knee_concurrency": report["knee_concurrency"]}))

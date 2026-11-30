@@ -147,6 +147,21 @@ jobs:
           kind="$(go env GOPATH)/bin/kind"
           trap '"$kind" delete cluster --name kubellm-v2-ci' EXIT
           "$kind" create cluster --name kubellm-v2-ci --config .github/kind-v2-ci.yaml --wait 120s
+          node=kubellm-v2-ci-control-plane
+          node_ip="$(kubectl get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
+          csr=""
+          for _ in {1..30}; do
+            csr="$(kubectl get csr -o json | jq -r --arg node "system:node:$node" \
+              '.items[] | select(.spec.signerName=="kubernetes.io/kubelet-serving" and .spec.username==$node) | .metadata.name' \
+              | head -n 1)"
+            [ -z "$csr" ] || break
+            sleep 1
+          done
+          [ -n "$csr" ]
+          csr_text="$(kubectl get csr "$csr" -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text)"
+          grep -Fq "CN = system:node:$node" <<< "$csr_text"
+          grep -Fq "IP Address:$node_ip" <<< "$csr_text"
+          kubectl certificate approve "$csr"
           docker build -t kubellm-ops-gateway:local ./gateway
           docker build -t kubellm-ops-mock-backend:local ./mock-backend
           "$kind" load docker-image --name kubellm-v2-ci kubellm-ops-gateway:local kubellm-ops-mock-backend:local
@@ -176,21 +191,6 @@ jobs:
           infer
           echo "KIND_MOCK_RECOVERY_S $(( $(date +%s) - started ))"
 
-          node=kubellm-v2-ci-control-plane
-          node_ip="$(kubectl get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
-          csr=""
-          for _ in {1..30}; do
-            csr="$(kubectl get csr -o json | jq -r --arg node "system:node:$node" \
-              '.items[] | select(.spec.signerName=="kubernetes.io/kubelet-serving" and .spec.username==$node) | .metadata.name' \
-              | head -n 1)"
-            [ -z "$csr" ] || break
-            sleep 1
-          done
-          [ -n "$csr" ]
-          csr_text="$(kubectl get csr "$csr" -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text)"
-          grep -F "DNS:$node" <<< "$csr_text"
-          grep -F "IP Address:$node_ip" <<< "$csr_text"
-          kubectl certificate approve "$csr"
           kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml
           kubectl -n kube-system patch deploy metrics-server --type=json \
             -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-certificate-authority=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"}]'

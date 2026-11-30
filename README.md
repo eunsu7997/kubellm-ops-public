@@ -5,6 +5,22 @@
 
 [![CI](https://github.com/eunsu7997/kubellm-ops-public/actions/workflows/ci.yml/badge.svg)](https://github.com/eunsu7997/kubellm-ops-public/actions/workflows/ci.yml)
 
+
+## v2.0 캡스톤 작업 브랜치
+
+**vLLM 요청이 몰릴 때 응답 지연과 실패를 확인하고, 새 요청의 진입량을 조절하는 AI 인프라 운영 프로젝트.** FastAPI Gateway에서 SSE 완료를 검증하고, vLLM의 대기·KV 캐시 지표를 바탕으로 동시성 한도를 선택적으로 조절합니다. vLLM 또는 CPU mock을 백엔드로 실행할 수 있습니다.
+
+| 검수 항목 | 자료 |
+| --- | --- |
+| 최종 변경 및 현재 검증 범위 | [최종 보고서](docs/v2/FINAL-REPORT.md) · [체크리스트](docs/v2/FINAL-CHECKLIST.md) |
+| 같은 부하에서 네 가지 정책 비교 | [벤치마크 보고서](docs/v2/BENCHMARK-REPORT.md) |
+| 실행·캡스톤 발표 | [사용자 가이드](docs/v2/USER-GUIDE.md) · [시연](docs/v2/CAPSTONE-DEMO.md) |
+
+v2에서 새로 수행한 정책 비교는 CPU mock 실험입니다. 아래 GPU 결과는 2026-10-22의 공개 측정 기록입니다.
+
+**English.** KubeLLM-Ops is a local vLLM serving and operations portfolio. The v2 branch adds request deadlines, SSE completion accounting, adaptive admission, fair queues, and reproducible CPU-mock evidence. See the reports for the status of hardware and Kubernetes validation.
+
+
 ## 처음 보는 순서
 
 1. [핵심 결과와 한계](docs/RESULTS.md)를 읽습니다.
@@ -52,7 +68,7 @@ flowchart LR
 | 부하·SLO 도구 | `scripts/load-test/` | open-loop 부하, 동시성 sweep, SLO 평가기 |
 | 운영 실험 | `scripts/ops/`, `scripts/failure-tests/` | 장애 주입·복구·안전 하네스(GPU 온도·VRAM 감시) |
 
-## 핵심 결과
+## 과거 GPU 운영 결과
 
 Qwen2.5-0.5B-Instruct, vLLM, RTX 4060, 2026-10-22 실행 (`d93e1bff…`). 목표는 실행 전에 고정했습니다: 전체 SSE E2E P99 ≤ 2.5초, 최종 오류율 0%.
 

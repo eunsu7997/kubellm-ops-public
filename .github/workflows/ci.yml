@@ -95,8 +95,18 @@ jobs:
       - name: Audit locked Gateway Python dependencies
         continue-on-error: true
         run: |
+          audit_status=0
           pipx run --spec pip-audit==2.10.0 pip-audit -r gateway/requirements.lock.txt \
-            --no-deps --disable-pip --progress-spinner off --format json --output .runtime/gateway-dependency-audit.json
+            --no-deps --disable-pip --progress-spinner off --format json --output .runtime/gateway-dependency-audit.json || audit_status=$?
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path(".runtime/gateway-dependency-audit.json").read_text())
+          result = {d["name"] + "==" + d["version"]: [{"id": v["id"], "fix_versions": v["fix_versions"]}
+                    for v in d["vulns"]] for d in data["dependencies"] if d["vulns"]}
+          print("DEPENDENCY_AUDIT " + json.dumps(result))
+          PY
+          exit "$audit_status"
 
       - name: Upload validation evidence
         if: always()
@@ -109,6 +119,7 @@ jobs:
             .runtime/gateway-dependency-audit.json
             results/scenario2_backend_unavailable_*.json
           if-no-files-found: warn
+          include-hidden-files: true
 
 
   mock-kubernetes:
@@ -131,13 +142,14 @@ jobs:
           kubectl -n kubellm-ops rollout status deployment/mock-backend --timeout=120s
           kubectl -n kubellm-ops rollout status deployment/gateway --timeout=120s
           infer() {
-            kubectl -n kubellm-ops port-forward service/gateway 18080:8000 > "$RUNNER_TEMP/kubellm-port.log" 2>&1 &
+            kubectl -n kubellm-ops port-forward service/gateway 18080:80 > "$RUNNER_TEMP/kubellm-port.log" 2>&1 &
             local forward=$!
             local response
             if ! response="$(curl -sf --retry-connrefused --retry 8 --retry-delay 1 --max-time 3 \
                 -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"ci smoke"}]}' \
                 http://127.0.0.1:18080/v1/chat/completions)"; then
-              kill "$forward"
+              cat "$RUNNER_TEMP/kubellm-port.log"
+              kill "$forward" 2>/dev/null || true
               return 1
             fi
             kill "$forward"

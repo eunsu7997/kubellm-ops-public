@@ -5,7 +5,7 @@ pydantic-settings 같은 별도 라이브러리 없이 표준 라이브러리 os
 """
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -45,7 +45,17 @@ class Settings:
     guard_delta_slo: float = float(os.environ.get("GATEWAY_GUARD_DELTA_SLO", "1.5"))
     guard_error_ratio: float = float(os.environ.get("GATEWAY_GUARD_ERROR_RATIO", "0.15"))
 
+    queue_size: int = int(os.environ.get("GATEWAY_QUEUE_SIZE", "0"))
+    queue_timeout: float = float(os.environ.get("GATEWAY_QUEUE_TIMEOUT", "2"))
+    priority_token: str = field(default=os.environ.get("GATEWAY_PRIORITY_TOKEN", ""), repr=False)
+
     def __post_init__(self):
+        if not 0 <= self.queue_size <= 4096 or (self.queue_size and not self.max_inflight):
+            raise ValueError("A bounded priority queue requires a positive concurrency limit")
+        if not math.isfinite(self.queue_timeout) or self.queue_timeout <= 0:
+            raise ValueError("GATEWAY_QUEUE_TIMEOUT must be positive and finite")
+        if self.priority_token and len(self.priority_token) < 16:
+            raise ValueError("GATEWAY_PRIORITY_TOKEN must contain at least 16 characters when set")
         if not math.isfinite(self.request_timeout) or self.request_timeout <= 0:
             raise ValueError("REQUEST_TIMEOUT must be positive and finite")
         if not math.isfinite(self.request_deadline) or self.request_deadline < 0:

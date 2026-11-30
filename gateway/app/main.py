@@ -31,6 +31,7 @@ from .metrics import (
     ERROR_COUNT,
     GUARD_ENABLED,
     INFLIGHT,
+    PRIORITY_COMPLETIONS,
     READINESS_CACHE_HITS,
     READINESS_CHECKS,
     READINESS_DURATION,
@@ -45,6 +46,7 @@ from .metrics import (
     TIME_TO_FIRST_DELTA,
     generate_metrics,
 )
+from .priority_queue import AdmissionRejected, PriorityQueue, trusted_priority
 from .sse import CompletionEvents
 
 logger = logging.getLogger("gateway")
@@ -57,7 +59,9 @@ _readiness_until = 0.0
 _backend_ready = False
 _inflight = 0
 _guard: Guard | None = None
+_queue: PriorityQueue | None = None
 _request_id: ContextVar[str] = ContextVar("request_id", default="-")
+_priority: ContextVar[str | None] = ContextVar("priority", default=None)
 
 
 class RequestIdMiddleware:
@@ -71,6 +75,7 @@ class RequestIdMiddleware:
 
         request_id = uuid4().hex
         token = _request_id.set(request_id)
+        priority_token = _priority.set(None)
 
         async def send_with_id(message):
             if message["type"] == "http.response.start":
@@ -80,6 +85,7 @@ class RequestIdMiddleware:
         try:
             await self.app(scope, receive, send_with_id)
         finally:
+            _priority.reset(priority_token)
             _request_id.reset(token)
 
 
@@ -97,6 +103,12 @@ class _Slot:
             self._released = True
             _inflight -= 1
             INFLIGHT.set(_inflight)
+            _dispatch_queue()
+
+
+def _dispatch_queue():
+    if _queue is not None:
+        _queue.dispatch()
 
 
 def _try_admit() -> _Slot | None:
@@ -117,6 +129,9 @@ def _observe(start: float, outcome: str, stream: bool, *, legacy: bool = True):
     REQUEST_DURATION.labels(outcome=outcome, stream=str(stream).lower()).observe(elapsed)
     if _guard is not None:
         _guard.observe(outcome)
+    priority = _priority.get()
+    if priority is not None:
+        PRIORITY_COMPLETIONS.labels(priority=priority, outcome=outcome).observe(elapsed)
     logger.info(
         "event=chat_complete request_id=%s outcome=%s stream=%s elapsed_ms=%.1f",
         _request_id.get(), outcome, stream, elapsed * 1000,
@@ -125,7 +140,7 @@ def _observe(start: float, outcome: str, stream: bool, *, legacy: bool = True):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _http_client, _ready, _readiness_lock, _readiness_until, _backend_ready, _guard
+    global _http_client, _ready, _readiness_lock, _readiness_until, _backend_ready, _guard, _queue
     client = httpx.AsyncClient(timeout=settings.request_timeout)
     _http_client = client
     _readiness_lock = asyncio.Lock()
@@ -133,12 +148,13 @@ async def lifespan(app: FastAPI):
     _backend_ready = False
     READINESS_ENABLED.set(int(settings.readiness_mode != "local"))
     BACKEND_READY.set(-1)
+    _queue = PriorityQueue(settings.queue_size, _try_admit) if settings.queue_size else None
     _guard = Guard(settings) if settings.guard_enabled else None
     GUARD_ENABLED.set(int(_guard is not None))
     poll = None
     if _guard is not None:
         poll = asyncio.create_task(
-            poll_pressure(_http_client, f"{settings.vllm_base_url}/metrics", _guard, lambda: None)
+            poll_pressure(_http_client, f"{settings.vllm_base_url}/metrics", _guard, _dispatch_queue)
         )
     _ready = True
     logger.info(
@@ -155,6 +171,7 @@ async def lifespan(app: FastAPI):
             poll.cancel()
             await asyncio.gather(poll, return_exceptions=True)
         _guard = None
+        _queue = None
         GUARD_ENABLED.set(0)
         await client.aclose()
         _http_client = None
@@ -288,11 +305,27 @@ async def chat_completions(request: Request):
         _observe(start, "unavailable", stream, legacy=False)
         raise HTTPException(status_code=503, detail="gateway not ready")
 
-    slot = _try_admit()
-    if slot is None:
+    try:
+        if _queue is None:
+            slot = _try_admit()
+            if slot is None:
+                raise AdmissionRejected("capacity")
+        else:
+            priority = trusted_priority(request.headers, settings.priority_token)
+            _priority.set(priority)
+            queue_deadline = min(deadline, asyncio.get_running_loop().time() + settings.queue_timeout)
+            slot = await _queue.wait(priority, queue_deadline, request.receive)
+    except AdmissionRejected as exc:
+        if exc.reason == "disconnected":
+            CLIENT_DISCONNECT_COUNT.inc()
+            _observe(start, "client_disconnect", stream, legacy=False)
+            return Response(status_code=499)
+        if exc.reason == "expired":
+            _observe(start, "queue_expired", stream, legacy=False)
+        else:
+            _observe(start, "rejected", stream, legacy=False)
         ADMISSION_REJECTED.inc()
         ERROR_COUNT.labels(status="429").inc()
-        _observe(start, "rejected", stream, legacy=False)
         return JSONResponse(
             status_code=429,
             content={"detail": "gateway at capacity, retry later"},

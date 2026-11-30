@@ -81,6 +81,15 @@ GUARD_OBSERVED = Gauge("gateway_guard_observed", "Last sampled vLLM pressure; ch
 GUARD_DECISIONS = Counter("gateway_guard_decisions_total", "Change of adaptive decision", ["reason"])
 GUARD_TRANSITIONS = Counter("gateway_guard_transitions_total", "Adaptive state transitions", ["previous", "state"])
 
+QUEUE_DEPTH = Gauge("gateway_queue_depth", "Current Gateway queue depth", ["priority"])
+PRIORITY_ADMISSIONS = Counter("gateway_priority_admissions_total", "Gateway admission results", ["priority", "outcome"])
+PRIORITY_WAIT = Histogram("gateway_priority_wait_seconds", "Time to admission", ["priority"], buckets=LATENCY_BUCKETS)
+
+PRIORITY_COMPLETIONS = Histogram(
+    "gateway_priority_duration_seconds", "End-to-end Gateway time by trusted priority and outcome",
+    ["priority", "outcome"], buckets=LATENCY_BUCKETS,
+)
+
 READINESS_ENABLED = Gauge(
     "gateway_backend_readiness_enabled", "1 when backend/inference readiness is enabled, otherwise 0",
 )

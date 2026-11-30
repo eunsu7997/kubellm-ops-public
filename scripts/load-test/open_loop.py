@@ -12,6 +12,7 @@ import csv
 import ipaddress
 import json
 import math
+import os
 import random
 import time
 from collections import Counter
@@ -154,7 +155,7 @@ async def _read_stream(response, result, start, clock):
     return False
 
 
-async def send_one(client, url, body, priority, timeout, clock=time.perf_counter):
+async def send_one(client, url, body, priority, timeout, clock=time.perf_counter, *, priority_token=None):
     """Send one streaming request; return only timings, counts and a category (never body text).
 
     Any httpx timeout is `timeout`, even after headers arrived; other transport errors after headers
@@ -164,8 +165,11 @@ async def send_one(client, url, body, priority, timeout, clock=time.perf_counter
               "chunks": 0, "completion_tokens": None, "tpot_s": None}
     headers_received = False
     start = clock()
+    headers = {"x-priority": priority}
+    if priority_token:
+        headers["x-gateway-priority-token"] = priority_token
     try:
-        async with client.stream("POST", url, json=body, headers={"x-priority": priority},
+        async with client.stream("POST", url, json=body, headers=headers,
                                  timeout=timeout) as response:
             headers_received = True
             status = result["status_code"] = response.status_code
@@ -242,14 +246,18 @@ async def run_schedule(schedule, send, max_in_flight, clock=time.perf_counter, s
     return records
 
 
-async def run(plan, schedule, transport=None, clock=time.perf_counter, sleep=asyncio.sleep, on_result=None):
+async def run(plan, schedule, transport=None, clock=time.perf_counter, sleep=asyncio.sleep, on_result=None,
+              *, priority_token=None):
     """Caller supplies a validated plan and its schedule."""
     body = request_body(plan["model"], plan["prompt_words"], plan["max_tokens"])
     limits = httpx.Limits(max_connections=plan["max_in_flight"], max_keepalive_connections=plan["max_in_flight"])
     async with httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False,
                                  limits=limits) as client:
         async def send(entry):
-            return await send_one(client, plan["endpoint"], body, entry["priority"], plan["timeout"], clock)
+            return await send_one(
+                client, plan["endpoint"], body, entry["priority"], plan["timeout"], clock,
+                priority_token=priority_token,
+            )
         return await run_schedule(schedule, send, plan["max_in_flight"], clock, sleep, on_result)
 
 
@@ -328,6 +336,8 @@ def main(argv=None, transport=None, clock=time.perf_counter, sleep=asyncio.sleep
     parser.add_argument("--output-dir", help="new directory for JSON and CSV; must not already exist")
     parser.add_argument("--progress-jsonl",
                         help="exclusive append-only metadata journal for external safety supervision")
+    parser.add_argument("--trusted-priority", action="store_true",
+                        help="send GATEWAY_PRIORITY_TOKEN from the environment to a numeric loopback Gateway")
     parser.add_argument("--allow-non-loopback", action="store_true")
     parser.add_argument("--allow-large-plan", action="store_true",
                         help=f"explicit override for more than {MAX_REQUESTS} requests, {MAX_PEAK_RATE:g} req/s "
@@ -365,6 +375,18 @@ def main(argv=None, transport=None, clock=time.perf_counter, sleep=asyncio.sleep
         url = endpoint(args.base_url, args.allow_non_loopback) if args.base_url else None
     except ValueError as exc:
         parser.error(str(exc))
+    token = None
+    if args.trusted_priority:
+        try:
+            if not args.base_url:
+                raise ValueError("--trusted-priority needs an explicit loopback base URL")
+            endpoint(args.base_url)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.execute:
+            token = os.environ.get("GATEWAY_PRIORITY_TOKEN")
+            if not token:
+                parser.error("--trusted-priority requires GATEWAY_PRIORITY_TOKEN in the environment")
     plan = {
         "endpoint": url, "model": args.model, "rate": args.rate, "duration_s": args.duration_s,
         "seed": args.seed, "burst": list(burst) if burst else None, "high_ratio": args.high_ratio,
@@ -375,6 +397,7 @@ def main(argv=None, transport=None, clock=time.perf_counter, sleep=asyncio.sleep
         "peak_arrival_rate_rps": peak,
         "started_at_utc": datetime.now(UTC).isoformat(),
         "allow_non_loopback": args.allow_non_loopback,
+        "trusted_priority": args.trusted_priority,
         "allow_large_plan": args.allow_large_plan,
         "execution": "EXECUTE" if args.execute else "DRY RUN; NOT VERIFIED",
         "request_timeout_note": "per HTTP phase; not a total experiment deadline",
@@ -391,9 +414,9 @@ def main(argv=None, transport=None, clock=time.perf_counter, sleep=asyncio.sleep
             def observe(record):
                 progress.write(json.dumps(record, allow_nan=False) + "\n")
                 progress.flush()
-            records = asyncio.run(run(plan, schedule, transport, clock, sleep, observe))
+            records = asyncio.run(run(plan, schedule, transport, clock, sleep, observe, priority_token=token))
     else:
-        records = asyncio.run(run(plan, schedule, transport, clock, sleep))
+        records = asyncio.run(run(plan, schedule, transport, clock, sleep, priority_token=token))
     summary = summarize(plan, records)
     write_results(directory, records, summary)
     print(json.dumps({"categories": summary["categories"], "output_dir": str(directory)}))

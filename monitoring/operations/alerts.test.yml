@@ -48,3 +48,32 @@ tests:
       - eval_time: 25s
         alertname: GatewayInferenceNotReady
         exp_alerts: []
+  - interval: 5s
+    input_series:
+      - series: gateway_guard_enabled{job="gateway",instance="gateway:8000"}
+        values: 1+0x15
+      - series: gateway_guard_telemetry_available{job="gateway",instance="gateway:8000"}
+        values: 0+0x15
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: GatewayAdaptiveTelemetryStale
+        exp_alerts: []
+      - eval_time: 1m5s
+        alertname: GatewayAdaptiveTelemetryStale
+        exp_alerts:
+          - exp_labels:
+              job: gateway
+              instance: gateway:8000
+              severity: warning
+            exp_annotations:
+              summary: Adaptive control is using the configured static fallback.
+  - interval: 5s
+    input_series:
+      - series: gateway_guard_enabled{job="gateway",instance="gateway:8000"}
+        values: 0+0x15
+      - series: gateway_guard_telemetry_available{job="gateway",instance="gateway:8000"}
+        values: 0+0x15
+    alert_rule_test:
+      - eval_time: 1m5s
+        alertname: GatewayAdaptiveTelemetryStale
+        exp_alerts: []

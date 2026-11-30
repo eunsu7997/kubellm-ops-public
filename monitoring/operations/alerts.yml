@@ -25,3 +25,53 @@ groups:
           severity: warning
         annotations:
           summary: Queue persisted for one minute; this is not a calibrated capacity or SLO threshold.
+
+  - name: kubellm-v2-safeguards
+    rules:
+      - alert: GatewayAdaptiveTelemetryStale
+        expr: (gateway_guard_enabled == 1) and (gateway_guard_telemetry_available == 0)
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Adaptive control is using the configured static fallback.
+      - alert: GatewayAdaptiveOverload
+        expr: (gateway_guard_state{state="OVERLOADED"} == 1) and on(instance,job) (gateway_guard_enabled == 1)
+        for: 2m
+        labels:
+          severity: warning
+      - alert: GatewayBackendFailureRatio
+        expr: |
+          (sum by (job,instance) (rate(gateway_backend_failures_total[5m]))
+          / sum by (job,instance) (rate(gateway_requests_total[5m])) > 0.1)
+          and sum by (job,instance) (increase(gateway_requests_total[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+      - alert: GatewayLatencySLOBreach
+        expr: |
+          (sum by (job,instance) (rate(gateway_request_duration_seconds_bucket{le="1",outcome="success"}[5m]))
+          / sum by (job,instance) (rate(gateway_requests_total[5m])) < 0.95)
+          and sum by (job,instance) (increase(gateway_requests_total[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Fewer than 95 percent of arrivals completed successfully within one second.
+      - alert: VllmKVCachePressure
+        expr: vllm:kv_cache_usage_perc >= 0.85
+        for: 2m
+        labels:
+          severity: warning
+      - alert: GpuObservationThermalLimit
+        expr: DCGM_FI_DEV_GPU_TEMP >= 80
+        for: 30s
+        labels:
+          severity: warning
+      - alert: GpuObservationLowFreeVRAM
+        expr: DCGM_FI_DEV_FB_FREE < 512
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: Free VRAM is below the local soak stop threshold. Correlate with KV cache and waiting work.

@@ -1,0 +1,187 @@
+name: Operations validation
+
+on:
+  push:
+    paths:
+      - '.github/workflows/operations-validation.yml'
+      - 'scripts/failure-tests/alert-delivery.compose.yml'
+      - 'scripts/failure-tests/verify_alert_delivery.py'
+      - 'scripts/load-test/open_loop.py'
+      - 'gateway/**'
+      - 'mock-backend/**'
+      - 'monitoring/**'
+      - 'docker-compose.vllm-secure.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  alert-delivery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build disposable alert test images
+        run: |
+          python -m pip install httpx==0.27.2
+          docker build -t kubellm-ops-gateway:operations-20261021 -t kubellm-ops-gateway:ci ./gateway
+          docker build -t kubellm-ops-mock:ci ./mock-backend
+          docker build -t kubellm-alert-receiver:ci ./monitoring/alert-receiver
+      - name: Verify Prometheus firing and recovery reach the actual local webhook
+        run: python scripts/failure-tests/verify_alert_delivery.py --output .runtime/operations/alert-delivery.json
+      - name: Upload delivery record
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: alert-delivery
+          path: .runtime/operations/alert-delivery.json
+          include-hidden-files: true
+
+  image-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [service-images, vllm-image, vllm-candidate]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install checksum-pinned Trivy
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/trivy"
+          mkdir -p "$dir" .runtime/image-audit
+          curl -fsSL --retry 3 https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz \
+            -o "$dir/trivy.tar.gz"
+          printf 'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf  %s\n' "$dir/trivy.tar.gz" | sha256sum -c
+          tar -xf "$dir/trivy.tar.gz" -C "$dir" trivy
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Scan built service images from local archives
+        if: matrix.scope == 'service-images'
+        shell: bash
+        run: |
+          docker build -t kubellm-ops-gateway:operations-20261021 ./gateway
+          docker build -t kubellm-ops-mock:ci ./mock-backend
+          docker build -t kubellm-alert-receiver:ci ./monitoring/alert-receiver
+          scan() {
+            local label="$1" image="$2" archive="$RUNNER_TEMP/$1.tar"
+            docker save "$image" -o "$archive"
+            trivy image --input "$archive" --scanners vuln --pkg-types os,library \
+              --timeout 6m --exit-code 0 -f json -o ".runtime/image-audit/$label.json"
+            rm -f "$archive"
+          }
+          scan gateway kubellm-ops-gateway:operations-20261021
+          scan mock kubellm-ops-mock:ci
+          scan alert-receiver kubellm-alert-receiver:ci
+      - name: Scan the pinned vLLM image without starting it
+        if: matrix.scope == 'vllm-image'
+        shell: bash
+        run: |
+          image="$(awk '/^[[:space:]]*image: vllm\/vllm-openai@sha256:/ {print $2; exit}' docker-compose.vllm-secure.yml)"
+          test -n "$image"
+          trivy image --image-src remote --platform linux/amd64 --scanners vuln --pkg-types os,library \
+            --timeout 9m --exit-code 0 -f json -o .runtime/image-audit/vllm.json "$image"
+      - name: Scan the official vLLM 0.34.0 candidate without deploying it
+        if: matrix.scope == 'vllm-candidate'
+        shell: bash
+        run: |
+          trivy image --image-src remote --platform linux/amd64 --scanners vuln --pkg-types os,library \
+            --timeout 9m --exit-code 0 -f json -o .runtime/image-audit/vllm-candidate.json vllm/vllm-openai:v0.34.0
+      - name: Count findings in each completed report
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          from collections import Counter
+          from pathlib import Path
+
+          for path in sorted(Path(".runtime/image-audit").glob("*.json")):
+              document = json.loads(path.read_text())
+              findings = [v for result in document["Results"] for v in (result.get("Vulnerabilities") or [])]
+              result = {
+                  "image": path.stem,
+                  "results": len(document["Results"]),
+                  "artifact": document.get("ArtifactName"),
+                  "image_id": document.get("Metadata", {}).get("ImageID"),
+                  "repo_digests": document.get("Metadata", {}).get("RepoDigests"),
+                  "severity": dict(Counter(v["Severity"] for v in findings)),
+                  "high_critical_with_fix_records": sum(
+                      bool(v.get("FixedVersion")) and v["Severity"] in {"HIGH", "CRITICAL"} for v in findings
+                  ),
+              }
+              print("IMAGE_AUDIT " + json.dumps(result))
+              if path.stem in {"gateway", "mock", "alert-receiver"}:
+                  fixes = [{key: v.get(key) for key in ("VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion")}
+                           for v in findings if v.get("FixedVersion") and v["Severity"] in {"HIGH", "CRITICAL"}]
+                  print("IMAGE_PATCHABLE " + json.dumps({"image": path.stem, "findings": fixes}))
+          PY
+      - name: Upload detailed image reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: image-audit-${{ matrix.scope }}
+          path: .runtime/image-audit/*.json
+          include-hidden-files: true
+
+  mock-soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Run ten minutes of bounded CPU mock SSE traffic
+        shell: bash
+        run: |
+          python -m pip install httpx==0.27.2
+          docker build -t kubellm-ops-gateway:ci ./gateway
+          docker build -t kubellm-ops-mock:ci ./mock-backend
+          stack=(docker compose -p kubellm-v2-mock-soak -f scripts/failure-tests/alert-delivery.compose.yml)
+          trap '"${stack[@]}" down -v' EXIT
+          "${stack[@]}" up -d --no-build vllm gateway
+          curl -fsS --retry-all-errors --retry 15 --retry-delay 1 http://127.0.0.1:18113/readyz > /dev/null
+          mkdir -p .runtime/mock-soak
+          curl -fsS http://127.0.0.1:18113/metrics > .runtime/mock-soak/initial-metrics.txt
+          python scripts/load-test/open_loop.py --base-url http://127.0.0.1:18113 --model mock-model \
+            --rate 1 --duration-s 600 --warmup-s 30 --seed 1130 --max-in-flight 4 --max-tokens 16 \
+            --slo-ttft-s 0.13 --allow-large-plan --execute --output-dir .runtime/mock-soak/workload
+          curl -fsS http://127.0.0.1:18113/metrics > .runtime/mock-soak/final-metrics.txt
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          root = Path(".runtime/mock-soak")
+          summary = json.loads((root / "workload/summary.json").read_text())
+          categories = summary["categories"]
+          metrics = {}
+          for snapshot in ("initial", "final"):
+              metrics[snapshot] = {}
+              for name in ("process_resident_memory_bytes", "gateway_inflight_requests"):
+                  line = next(line for line in (root / f"{snapshot}-metrics.txt").read_text().splitlines()
+                              if line.startswith(name + " "))
+                  metrics[snapshot][name] = float(line.split()[-1])
+          result = {"elapsed_plan_seconds": 600, "outcomes": categories, "gateway_metrics": metrics,
+                    "first_content_p95_s": summary["latency"]["all"]["ttft_s"]["p95"]}
+          (root / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+          print("MOCK_SOAK " + json.dumps(result))
+          assert categories.get("success", 0) > 0 and len(categories) == 1, "unexpected request outcomes"
+          assert metrics["final"]["gateway_inflight_requests"] == 0, "Gateway did not release all slots"
+          PY
+      - name: Upload stability measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cpu-mock-soak
+          path: .runtime/mock-soak/
+          include-hidden-files: true

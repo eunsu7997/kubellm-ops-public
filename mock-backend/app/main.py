@@ -10,9 +10,10 @@ import json
 import os
 import time
 import uuid
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 app = FastAPI(title="KubeLLM-Ops Mock Backend")
 
@@ -33,6 +34,10 @@ TOKEN_DELAY_SECONDS = float(os.environ.get("MOCK_TOKEN_DELAY_SECONDS", "0"))
 MAX_CONCURRENCY = int(os.environ.get("MOCK_MAX_CONCURRENCY", "0"))
 OUTPUT_TOKENS = int(os.environ.get("MOCK_OUTPUT_TOKENS", "16"))
 _slots: asyncio.Semaphore | None = None
+_running = 0
+_waiting = 0
+PRESSURE_METRICS = os.environ.get("MOCK_PRESSURE_METRICS") == "1"
+
 
 
 def _slot() -> asyncio.Semaphore | None:
@@ -42,16 +47,45 @@ def _slot() -> asyncio.Semaphore | None:
     return _slots
 
 
+@asynccontextmanager
+async def _generation_slot():
+    global _running, _waiting
+    slot = _slot()
+    if slot is not None:
+        _waiting += 1
+        try:
+            await slot.acquire()
+        finally:
+            _waiting -= 1
+    _running += 1
+    try:
+        yield
+    finally:
+        _running -= 1
+        if slot is not None:
+            slot.release()
+
+
+@app.get("/metrics", include_in_schema=False)
+async def metrics():
+    if not PRESSURE_METRICS or MAX_CONCURRENCY <= 0:
+        raise HTTPException(status_code=404)
+    # Synthetic pressure metrics for the GPU-free experiment.
+    lines = (
+        "# TYPE vllm:num_requests_running gauge", f"vllm:num_requests_running {_running}",
+        "# TYPE vllm:num_requests_waiting gauge", f"vllm:num_requests_waiting {_waiting}",
+        "# TYPE vllm:kv_cache_usage_perc gauge", f"vllm:kv_cache_usage_perc {0.6 * _running / MAX_CONCURRENCY}",
+    )
+    return PlainTextResponse("\n".join(lines) + "\n")
+
+
 def _sse(obj) -> bytes:
     return f"data: {json.dumps(obj)}\n\n".encode()
 
 
-async def _stream(model: str, words: list[str]):
+async def _stream(model: str, words: list[str], prompt_tokens: int, include_usage: bool):
     """OpenAI 형식 SSE: 토큰마다 delta 청크, 마지막에 [DONE]. 생성하는 동안 슬롯을 점유한다."""
-    slot = _slot()
-    if slot is not None:
-        await slot.acquire()
-    try:
+    async with _generation_slot():
         cid = f"mock-{uuid.uuid4().hex[:8]}"
         for i, word in enumerate(words):
             if TOKEN_DELAY_SECONDS:
@@ -61,10 +95,12 @@ async def _stream(model: str, words: list[str]):
                         "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]})
         yield _sse({"id": cid, "object": "chat.completion.chunk", "model": model,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+        if include_usage:
+            yield _sse({"id": cid, "choices": [], "usage": {
+                "prompt_tokens": prompt_tokens, "completion_tokens": len(words),
+                "total_tokens": prompt_tokens + len(words),
+            }})
         yield b"data: [DONE]\n\n"
-    finally:
-        if slot is not None:
-            slot.release()
 
 
 @app.get("/healthz")
@@ -111,17 +147,13 @@ async def chat_completions(payload: dict, x_mock_mode: str | None = Header(defau
     if payload.get("stream") is True:
         n = int(payload.get("max_tokens") or OUTPUT_TOKENS)
         words = (completion_text.split() * (n // max(1, len(completion_text.split())) + 1))[:max(1, n)]
-        return StreamingResponse(_stream(model, words), media_type="text/event-stream")
+        stream_options = payload.get("stream_options")
+        include_usage = isinstance(stream_options, dict) and stream_options.get("include_usage") is True
+        return StreamingResponse(_stream(model, words, prompt_tokens, include_usage), media_type="text/event-stream")
 
-    slot = _slot()
-    if slot is not None or TOKEN_DELAY_SECONDS:
-        if slot is not None:
-            await slot.acquire()
-        try:
+    async with _generation_slot():
+        if MAX_CONCURRENCY > 0 or TOKEN_DELAY_SECONDS:
             await asyncio.sleep(TOKEN_DELAY_SECONDS * len(completion_text.split()))
-        finally:
-            if slot is not None:
-                slot.release()
     completion_tokens = max(1, len(completion_text.split()))
 
     return JSONResponse(

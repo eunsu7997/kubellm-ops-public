@@ -62,6 +62,34 @@ TIME_TO_FIRST_CHUNK = Histogram(
     buckets=LATENCY_BUCKETS,
 )
 
+TIME_TO_FIRST_DELTA = Histogram(
+    "gateway_time_to_first_generated_delta_seconds",
+    "Elapsed time to first generated content, reasoning or tool-call delta at the Gateway",
+    buckets=LATENCY_BUCKETS,
+)
+STREAM_FAILURES = Counter(
+    "gateway_stream_failures_total",
+    "Failed SSE streams after response headers, by classification",
+    ["reason"],
+)
+
+GUARD_ENABLED = Gauge("gateway_guard_enabled", "1 when adaptive admission is enabled")
+GUARD_LIMIT = Gauge("gateway_guard_limit", "Current per-process adaptive concurrency limit")
+GUARD_TELEMETRY = Gauge("gateway_guard_telemetry_available", "1 when vLLM pressure telemetry is fresh")
+GUARD_STATE = Gauge("gateway_guard_state", "Active adaptive controller state", ["state"])
+GUARD_OBSERVED = Gauge("gateway_guard_observed", "Last sampled vLLM pressure; check freshness", ["signal"])
+GUARD_DECISIONS = Counter("gateway_guard_decisions_total", "Change of adaptive decision", ["reason"])
+GUARD_TRANSITIONS = Counter("gateway_guard_transitions_total", "Adaptive state transitions", ["previous", "state"])
+
+QUEUE_DEPTH = Gauge("gateway_queue_depth", "Current Gateway queue depth", ["priority"])
+PRIORITY_ADMISSIONS = Counter("gateway_priority_admissions_total", "Gateway admission results", ["priority", "outcome"])
+PRIORITY_WAIT = Histogram("gateway_priority_wait_seconds", "Time to admission", ["priority"], buckets=LATENCY_BUCKETS)
+
+PRIORITY_COMPLETIONS = Histogram(
+    "gateway_priority_duration_seconds", "End-to-end Gateway time by trusted priority and outcome",
+    ["priority", "outcome"], buckets=LATENCY_BUCKETS,
+)
+
 READINESS_ENABLED = Gauge(
     "gateway_backend_readiness_enabled", "1 when backend/inference readiness is enabled, otherwise 0",
 )
@@ -95,6 +123,8 @@ __all__ = [
     "CLIENT_DISCONNECT_COUNT",
     "REQUEST_LATENCY",
     "TIME_TO_FIRST_CHUNK",
+    "TIME_TO_FIRST_DELTA",
+    "STREAM_FAILURES",
     "REQUEST_DURATION",
     "INFLIGHT",
     "ADMISSION_REJECTED",

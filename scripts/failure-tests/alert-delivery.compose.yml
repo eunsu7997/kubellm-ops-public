@@ -1,0 +1,33 @@
+services:
+  gateway:
+    image: kubellm-ops-gateway:ci
+    environment:
+      VLLM_BASE_URL: http://vllm:8000
+      MODEL_NAME: mock-model
+    ports: ["127.0.0.1:18113:8000"]
+  vllm:
+    image: kubellm-ops-mock:ci
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      disable: true
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    ports: ["127.0.0.1:19113:9090"]
+    volumes:
+      - ../../monitoring/operations/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../../monitoring/operations/alerts.yml:/etc/prometheus/alerts.yml:ro
+  alertmanager:
+    image: prom/alertmanager@sha256:e9733bafb1bdef9b00e25a21f8f99dc26a22224bf16641ad754d1649f4c3357a
+    volumes:
+      - ../../monitoring/operations/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager", "--cluster.listen-address="]
+  alert-receiver:
+    image: kubellm-alert-receiver:ci
+    ports: ["127.0.0.1:19114:8000"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - evidence:/data
+volumes:
+  evidence:

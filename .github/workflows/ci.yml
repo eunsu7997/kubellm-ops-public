@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, Node 24
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6, Node 24
         with:
@@ -28,7 +29,7 @@ jobs:
         run: ruff check .
 
       - name: pytest
-        run: pytest -q
+        run: pytest -q --junitxml=.runtime/pytest.xml
 
       - name: Validate YAML syntax (k8s manifests, monitoring configs, compose)
         run: |
@@ -51,7 +52,168 @@ jobs:
         run: |
           kubectl kustomize k8s/ > /dev/null
           kubectl kustomize k8s/overlays/gpu > /dev/null
+          kubectl kustomize k8s/overlays/mock-autoscale > /dev/null
 
-  # GPU/Kubernetes가 필요한 검증(Docker build, kubectl apply, vLLM 실행 등)은 GitHub-hosted
-  # runner에 GPU와 클러스터가 없어 여기서 돌리지 않는다. 검증 범위는 README의 "검증 범위" 표에,
-  # 실제 실행 기록은 docs/KUBERNETES-LIVE-VALIDATION.md와 scripts/failure-tests/ 에 있다.
+      - name: Test Prometheus rules
+        run: |
+          docker run --rm --network none -v "$PWD/monitoring/operations:/rules:ro" -w /rules \
+            --entrypoint /bin/promtool prom/prometheus:v2.55.1 test rules alerts.test.yml
+
+      - name: Build Gateway and mock images
+        run: |
+          docker build -t kubellm-ops-gateway:ci ./gateway
+          docker build -t kubellm-ops-mock:ci ./mock-backend
+
+      - name: Compare CPU mock against public baseline
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/kubellm-baseline" 7e3f3c130b8c67d76295f3849b699d495df1cb15
+          python -m venv "$RUNNER_TEMP/kubellm-baseline-venv"
+          baseline_python="$RUNNER_TEMP/kubellm-baseline-venv/bin/python"
+          "$baseline_python" -m pip install -r "$RUNNER_TEMP/kubellm-baseline/gateway/requirements.txt"
+          python scripts/load-test/compare_v2_mock.py \
+            --baseline-root "$RUNNER_TEMP/kubellm-baseline" --baseline-python "$baseline_python" --out .runtime/v2-mock
+
+      - name: Validate local process failure and recovery
+        run: python scripts/failure-tests/scenario2_backend_unavailable.py
+
+      - name: Verify dashboard provisioning and capture mock demo
+        run: |
+          export KUBELLM_GRAFANA_PASSWORD="$(openssl rand -hex 24)"
+          trap '[ -z "$demo_pid" ] || kill "$demo_pid"; docker compose down -v' EXIT
+          demo_pid=""
+          docker compose up -d --build
+          curl --silent --show-error --fail --retry 30 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:3000/api/health > /dev/null
+          curl --silent --show-error --fail --retry 15 --retry-delay 1 --retry-all-errors \
+            -u "admin:$KUBELLM_GRAFANA_PASSWORD" 'http://127.0.0.1:3000/api/search?tag=v2' \
+            | python -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows)==5, rows; print("GRAFANA_DASHBOARDS", len(rows))'
+
+          for attempt in {1..15}; do
+            if curl -fsS --get --data-urlencode 'query=up{job="gateway"}' http://127.0.0.1:9090/api/v1/query \
+                | jq -e 'any(.data.result[]; .value[1] == "1")' > /dev/null; then
+              echo "PROMETHEUS_GATEWAY_UP 1"
+              break
+            fi
+            [ "$attempt" -lt 15 ]
+            sleep 2
+          done
+          KUBELLM_CHAT_MODE=mock python -m uvicorn scripts.ops.chat_demo:app --port 18004 > .runtime/mock-demo.log 2>&1 &
+          demo_pid=$!
+          curl --silent --show-error --fail --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18004/ > /dev/null
+          npm install --prefix "$RUNNER_TEMP/kubellm-browser" --ignore-scripts playwright@1.56.1
+          CHROME_PATH="$(command -v google-chrome)" NODE_PATH="$RUNNER_TEMP/kubellm-browser/node_modules" \
+            node .github/scripts/capture_mock_demo.cjs
+
+      - name: Audit locked Gateway Python dependencies
+        continue-on-error: true
+        run: |
+          audit_status=0
+          pipx run --spec pip-audit==2.10.0 pip-audit -r gateway/requirements.lock.txt \
+            --no-deps --disable-pip --progress-spinner off --format json --output .runtime/gateway-dependency-audit.json || audit_status=$?
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path(".runtime/gateway-dependency-audit.json").read_text())
+          result = {d["name"] + "==" + d["version"]: [{"id": v["id"], "fix_versions": v["fix_versions"]}
+                    for v in d["vulns"]] for d in data["dependencies"] if d["vulns"]}
+          print("DEPENDENCY_AUDIT " + json.dumps(result))
+          PY
+          exit "$audit_status"
+
+      - name: Upload validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kubellm-v2-validation
+          path: |
+            .runtime/pytest.xml
+            .runtime/v2-mock/
+            .runtime/gateway-dependency-audit.json
+            results/scenario2_backend_unavailable_*.json
+          if-no-files-found: warn
+          include-hidden-files: true
+
+
+  mock-kubernetes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, Node 24
+        with:
+          persist-credentials: false
+      - name: Deploy CPU mock to disposable kind cluster and verify Pod recovery and CPU autoscaling
+        run: |
+          go install sigs.k8s.io/kind@v0.27.0
+          kind="$(go env GOPATH)/bin/kind"
+          trap '"$kind" delete cluster --name kubellm-v2-ci' EXIT
+          "$kind" create cluster --name kubellm-v2-ci --config .github/kind-v2-ci.yaml --wait 120s
+          node=kubellm-v2-ci-control-plane
+          node_ip="$(kubectl get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
+          csr=""
+          for _ in {1..30}; do
+            csr="$(kubectl get csr -o json | jq -r --arg node "system:node:$node" \
+              '.items[] | select(.spec.signerName=="kubernetes.io/kubelet-serving" and .spec.username==$node) | .metadata.name' \
+              | head -n 1)"
+            [ -z "$csr" ] || break
+            sleep 1
+          done
+          [ -n "$csr" ]
+          csr_text="$(kubectl get csr "$csr" -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text)"
+          grep -Fq "CN = system:node:$node" <<< "$csr_text"
+          grep -Fq "IP Address:$node_ip" <<< "$csr_text"
+          kubectl certificate approve "$csr"
+          docker build -t kubellm-ops-gateway:local ./gateway
+          docker build -t kubellm-ops-mock-backend:local ./mock-backend
+          "$kind" load docker-image --name kubellm-v2-ci kubellm-ops-gateway:local kubellm-ops-mock-backend:local
+          kubectl apply -k k8s/
+          kubectl -n kubellm-ops rollout status deployment/mock-backend --timeout=120s
+          kubectl -n kubellm-ops rollout status deployment/gateway --timeout=120s
+          infer() {
+            kubectl -n kubellm-ops port-forward service/gateway 18080:80 > "$RUNNER_TEMP/kubellm-port.log" 2>&1 &
+            local forward=$!
+            local response
+            if ! response="$(curl -sf --retry-connrefused --retry 8 --retry-delay 1 --max-time 3 \
+                -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"ci smoke"}]}' \
+                http://127.0.0.1:18080/v1/chat/completions)"; then
+              cat "$RUNNER_TEMP/kubellm-port.log"
+              kill "$forward" 2>/dev/null || true
+              return 1
+            fi
+            kill "$forward"
+            wait "$forward" || true
+            jq -e '.choices[0].message.content | contains("ci smoke")' <<< "$response"
+          }
+          infer
+          old="$(kubectl -n kubellm-ops get pods -l app=gateway -o jsonpath='{.items[0].metadata.name}')"
+          started=$(date +%s)
+          kubectl -n kubellm-ops delete "pod/$old" --timeout=90s
+          kubectl -n kubellm-ops rollout status deployment/gateway --timeout=120s
+          infer
+          echo "KIND_MOCK_RECOVERY_S $(( $(date +%s) - started ))"
+
+          kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml
+          kubectl -n kube-system patch deploy metrics-server --type=json \
+            -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-certificate-authority=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"}]'
+          kubectl wait --for=condition=Available apiservice/v1beta1.metrics.k8s.io --timeout=150s
+          kubectl apply -k k8s/overlays/mock-autoscale
+          for pod in $(kubectl -n kubellm-ops get pod -l app=gateway -o name); do
+            kubectl -n kubellm-ops exec "$pod" -- python -c \
+              'import time; deadline = time.monotonic() + 85; exec("while time.monotonic() < deadline:\n pass")' &
+          done
+          scaled=""
+          for _ in {1..45}; do
+            hpa_desired="$(kubectl -n kubellm-ops get hpa gateway -o jsonpath='{.status.desiredReplicas}')"
+            gateway_ready="$(kubectl -n kubellm-ops get deploy gateway -o jsonpath='{.status.readyReplicas}')"
+            if [ "${hpa_desired:-0}" -ge 3 ] && [ "${gateway_ready:-0}" -ge 3 ]; then
+              scaled="$gateway_ready"
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$scaled" ]; then
+            kubectl -n kubellm-ops describe hpa gateway
+            kubectl -n kube-system logs deploy/metrics-server --tail=30
+            exit 1
+          fi
+          infer
+          echo "KIND_MOCK_HPA_READY_REPLICAS $scaled"

@@ -102,8 +102,8 @@ def test_tcp_stream_disconnect_releases_slot_and_queue_timeout_is_429():
     import httpx
     import uvicorn
     from fastapi import FastAPI
-    from fastapi.responses import StreamingResponse
 
+    from gateway.app.sse import DisconnectAwareStreamingResponse
     from scripts.ops.http_admission import make_app
 
     async def trial():
@@ -115,7 +115,7 @@ def test_tcp_stream_disconnect_releases_slot_and_queue_timeout_is_429():
                 yield 'data: {"choices":[{"delta":{"content":"mock"}}]}\n\n'
                 await asyncio.sleep(10)
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(chunks(), media_type="text/event-stream")
+            return DisconnectAwareStreamingResponse(chunks(), media_type="text/event-stream")
 
         sockets = []
         servers = []

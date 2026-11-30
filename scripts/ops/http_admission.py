@@ -5,14 +5,22 @@ Single process/event loop only. Not a production admission service.
 """
 import asyncio
 import math
+import sys
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 import anyio
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from gateway.app.sse import DisconnectAwareStreamingResponse  # noqa: E402
 
 
 class Rejected(Exception):
@@ -223,6 +231,13 @@ def make_app(gate, prompts, upstream="http://127.0.0.1:18003", model="Qwen/Qwen2
             await gate.release(ticket)
             raise
 
+        async def cleanup():
+            with anyio.CancelScope(shield=True):
+                try:
+                    await response.aclose()
+                finally:
+                    await gate.release(ticket)
+
         async def relay():
             import json
             try:
@@ -239,9 +254,10 @@ def make_app(gate, prompts, upstream="http://127.0.0.1:18003", model="Qwen/Qwen2
                             pass
                     yield line + "\n"
             finally:
-                with anyio.CancelScope(shield=True):
-                    await response.aclose()
-                    await gate.release(ticket)
-        return StreamingResponse(relay(), media_type="text/event-stream")
+                await cleanup()
+
+        return DisconnectAwareStreamingResponse(
+            relay(), media_type="text/event-stream", background=BackgroundTask(cleanup),
+        )
 
     return app

@@ -67,8 +67,11 @@ jobs:
       - name: Compare CPU mock against public baseline
         run: |
           git worktree add --detach "$RUNNER_TEMP/kubellm-baseline" 7e3f3c130b8c67d76295f3849b699d495df1cb15
+          python -m venv "$RUNNER_TEMP/kubellm-baseline-venv"
+          baseline_python="$RUNNER_TEMP/kubellm-baseline-venv/bin/python"
+          "$baseline_python" -m pip install -r "$RUNNER_TEMP/kubellm-baseline/gateway/requirements.txt"
           python scripts/load-test/compare_v2_mock.py \
-            --baseline-root "$RUNNER_TEMP/kubellm-baseline" --out .runtime/v2-mock
+            --baseline-root "$RUNNER_TEMP/kubellm-baseline" --baseline-python "$baseline_python" --out .runtime/v2-mock
 
       - name: Validate local process failure and recovery
         run: python scripts/failure-tests/scenario2_backend_unavailable.py

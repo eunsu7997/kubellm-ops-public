@@ -112,13 +112,15 @@ def mean_queue_wait(telemetry):
     return total / count if count else None
 
 
-def configured_gateway(mode, baseline_root, port, upstream):
+def configured_gateway(mode, baseline_root, baseline_python, port, upstream):
     gateway = make_gateway(port, upstream, request_timeout=3.0)
     # Experiments use an explicit, reproducible policy even if the shell already has Gateway overrides.
     env = {key: val for key, val in gateway.env.items() if not key.startswith(("GATEWAY_", "READINESS_"))}
     env["GATEWAY_MAX_INFLIGHT"] = {"baseline": "0", "static": "2", "adaptive": "4", "priority": "2"}[mode]
     if mode == "baseline":
         gateway.cwd = baseline_root
+        if baseline_python is not None:
+            gateway.cmd[0] = str(baseline_python)
     elif mode == "adaptive":
         env.update(GATEWAY_ADMISSION_MODE="adaptive", GATEWAY_GUARD_POLL_SECONDS="0.05",
                    GATEWAY_GUARD_TTL="0.4", GATEWAY_GUARD_DECREASE_SECONDS="0.2",
@@ -135,6 +137,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--baseline-root", type=Path, required=True)
+    parser.add_argument("--baseline-python", type=Path, help="Python from a venv with the baseline dependencies")
     parser.add_argument("--mock-port", type=int, default=18101)
     parser.add_argument("--gateway-port", type=int, default=18102)
     args = parser.parse_args()
@@ -153,7 +156,9 @@ def main():
             raise RuntimeError("mock backend failed to start")
         for i, seed in enumerate(SEEDS):
             for mode in MODES[i:] + MODES[:i]:
-                gateway = configured_gateway(mode, args.baseline_root.resolve(), args.gateway_port, upstream)
+                gateway = configured_gateway(
+                    mode, args.baseline_root.resolve(), args.baseline_python, args.gateway_port, upstream,
+                )
                 result = run_case(mode, seed, args.out, gateway, base_url)
                 results.append(result)
                 print("MOCK_RESULT " + json.dumps(result), flush=True)

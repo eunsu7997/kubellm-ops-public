@@ -126,3 +126,32 @@ def test_invalid_limits_are_rejected(flag, value):
     with pytest.raises(SystemExit) as exc:
         sweep.main(["--base-url", "http://127.0.0.1:9", "--model", "m", flag, value])
     assert exc.value.code == 2
+
+
+def test_stream_deadline_even_when_chunks_keep_arriving():
+    import httpx
+
+    class SlowStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            for _ in range(30):
+                yield b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'
+                await asyncio.sleep(0.02)
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            self.closed = True
+
+    async def run():
+        stream = SlowStream()
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await sweep._one(client, "http://mock/v1/chat/completions", {}, 1, 0, 0.1)
+        return result, stream.closed
+
+    result, closed = asyncio.run(run())
+    assert result.status == "deadline_exceeded"
+    assert 0 < result.chunks < 30
+    assert result.ttft_s is not None
+    assert closed

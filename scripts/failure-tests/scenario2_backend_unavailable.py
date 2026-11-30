@@ -124,6 +124,7 @@ def main() -> None:
         # 있다. 두 경우 모두 "백엔드에 도달할 수 없다"는 동일한 장애를 gateway가 502/504로
         # 일반화해서 반환하고 사용자에게 원인을 노출하지 않는다는 점은 동일하므로 둘 다 정상
         # 동작으로 간주한다 — docs/incidents 문서에 이 관측을 그대로 기록한다.
+        outage_started = time.monotonic()
         mock_backend.stop()
         time.sleep(0.5)
         resp = client.post(
@@ -150,6 +151,27 @@ def main() -> None:
             }
         )
 
+        failure_detected = time.monotonic()
+        mock_backend = make_mock_backend(BACKEND_PORT, extra_env={"MOCK_FORCE_MODE": "normal"})
+        recovery_started = time.monotonic()
+        mock_backend.start()
+        assert wait_until_healthy(f"{BACKEND_URL}/healthz"), "mock backend did not restart"
+        restored = client.post(
+            f"{GATEWAY_URL}/v1/chat/completions",
+            json={"model": "mock-model", "messages": [{"role": "user", "content": "recovery check"}]},
+        )
+        restored_at = time.monotonic()
+        recovered = restored.status_code == 200 and bool(restored.json().get("choices"))
+        steps.append({
+            "step": "5_backend_restart_and_inference_recovery",
+            "expected_status": 200,
+            "actual_status": restored.status_code,
+            "inference_recovered": recovered,
+            "fault_to_detection_s": round(failure_detected - outage_started, 3),
+            "detection_to_recovery_start_s": round(recovery_started - failure_detected, 3),
+            "recovery_start_to_inference_s": round(restored_at - recovery_started, 3),
+            "fault_to_inference_recovery_s": round(restored_at - outage_started, 3),
+        })
         client.close()
 
         all_expected_matched = all(
@@ -164,7 +186,7 @@ def main() -> None:
 
         result = {
             "scenario": "2_backend_unavailable",
-            "verified": True,
+            "verified": all_expected_matched and recovered and failures_before < failures_mid < failures_after,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "all_expected_status_matched": all_expected_matched,
             "steps": steps,
@@ -177,6 +199,9 @@ def main() -> None:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     output_path = RESULTS_DIR / f"scenario2_backend_unavailable_{time.strftime('%Y%m%d_%H%M%S')}.json"
     output_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("MOCK_RECOVERY " + json.dumps(steps[-1], ensure_ascii=True))
+    if not result["verified"]:
+        raise SystemExit(1)
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
     print(f"\n[scenario2] 결과 저장: {output_path}")

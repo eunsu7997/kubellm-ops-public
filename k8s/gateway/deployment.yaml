@@ -7,6 +7,11 @@ metadata:
     app: gateway
 spec:
   replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: gateway
@@ -15,6 +20,7 @@ spec:
       labels:
         app: gateway
     spec:
+      terminationGracePeriodSeconds: 135
       # Gateway 이미지는 uid 10001 비root 사용자로 실행된다(gateway/Dockerfile).
       securityContext:
         runAsNonRoot: true
@@ -32,6 +38,8 @@ spec:
           # 빌드: docker build -t kubellm-ops-gateway:local ./gateway
           image: kubellm-ops-gateway:local
           imagePullPolicy: IfNotPresent
+          command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+          args: ["--timeout-graceful-shutdown", "125"]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -39,6 +47,13 @@ spec:
               drop: ["ALL"]
           ports:
             - containerPort: 8000
+          env:
+            - name: GATEWAY_PRIORITY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: gateway-priority
+                  key: GATEWAY_PRIORITY_TOKEN
+                  optional: true
           envFrom:
             - configMapRef:
                 name: gateway-config

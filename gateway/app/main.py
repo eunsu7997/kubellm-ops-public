@@ -158,9 +158,7 @@ async def lifespan(app: FastAPI):
         )
     _ready = True
     logger.info(
-        "gateway startup complete backend=%s model=%s timeout=%.1fs",
-        settings.vllm_base_url,
-        settings.model_name,
+        "event=gateway_ready timeout_s=%.1f",
         settings.request_timeout,
     )
     try:
@@ -521,7 +519,7 @@ def _backend_error_response(resp: httpx.Response, url: str) -> JSONResponse:
     if resp.status_code >= 500:
         BACKEND_FAILURE_COUNT.labels(reason="backend_5xx").inc()
         ERROR_COUNT.labels(status=str(resp.status_code)).inc()
-        logger.warning("backend returned %s url=%s", resp.status_code, url)
+        logger.warning("event=backend_status request_id=%s upstream_status=%s", _request_id.get(), resp.status_code)
         raise HTTPException(status_code=502, detail="backend returned an error")
 
     ERROR_COUNT.labels(status=str(resp.status_code)).inc()

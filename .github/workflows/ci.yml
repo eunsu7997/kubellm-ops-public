@@ -52,6 +52,7 @@ jobs:
         run: |
           kubectl kustomize k8s/ > /dev/null
           kubectl kustomize k8s/overlays/gpu > /dev/null
+          kubectl kustomize k8s/overlays/mock-autoscale > /dev/null
 
       - name: Test Prometheus rules
         run: |
@@ -69,6 +70,26 @@ jobs:
           python scripts/load-test/compare_v2_mock.py \
             --baseline-root "$RUNNER_TEMP/kubellm-baseline" --out .runtime/v2-mock
 
+      - name: Validate local process failure and recovery
+        run: python scripts/failure-tests/scenario2_backend_unavailable.py
+
+      - name: Verify dashboard provisioning
+        run: |
+          export KUBELLM_GRAFANA_PASSWORD="$(openssl rand -hex 24)"
+          trap 'docker compose down -v' EXIT
+          docker compose up -d --build
+          curl --silent --show-error --fail --retry 30 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:3000/api/health > /dev/null
+          curl --silent --show-error --fail --retry 15 --retry-delay 1 --retry-all-errors \
+            -u "admin:$KUBELLM_GRAFANA_PASSWORD" 'http://127.0.0.1:3000/api/search?tag=v2' \
+            | python -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows)==5, rows; print("GRAFANA_DASHBOARDS", len(rows))'
+
+      - name: Audit locked Gateway Python dependencies
+        continue-on-error: true
+        run: |
+          pipx run --spec pip-audit==2.10.0 pip-audit -r gateway/requirements.lock.txt \
+            --no-deps --disable-pip --progress-spinner off --format json --output .runtime/gateway-dependency-audit.json
+
       - name: Upload validation evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -77,8 +98,48 @@ jobs:
           path: |
             .runtime/pytest.xml
             .runtime/v2-mock/
+            .runtime/gateway-dependency-audit.json
+            results/scenario2_backend_unavailable_*.json
           if-no-files-found: warn
 
-  # GPU/Kubernetes가 필요한 검증(Docker build, kubectl apply, vLLM 실행 등)은 GitHub-hosted
-  # runner에 GPU와 클러스터가 없어 여기서 돌리지 않는다. 검증 범위는 README의 "검증 범위" 표에,
-  # 실제 실행 기록은 docs/KUBERNETES-LIVE-VALIDATION.md와 scripts/failure-tests/ 에 있다.
+
+  mock-kubernetes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, Node 24
+        with:
+          persist-credentials: false
+      - name: Deploy CPU mock to disposable kind cluster and verify Pod recovery
+        run: |
+          go install sigs.k8s.io/kind@v0.27.0
+          kind="$(go env GOPATH)/bin/kind"
+          trap '"$kind" delete cluster --name kubellm-v2-ci' EXIT
+          "$kind" create cluster --name kubellm-v2-ci --wait 120s
+          docker build -t kubellm-ops-gateway:local ./gateway
+          docker build -t kubellm-ops-mock-backend:local ./mock-backend
+          "$kind" load docker-image --name kubellm-v2-ci kubellm-ops-gateway:local kubellm-ops-mock-backend:local
+          kubectl apply -k k8s/
+          kubectl -n kubellm-ops rollout status deployment/mock-backend --timeout=120s
+          kubectl -n kubellm-ops rollout status deployment/gateway --timeout=120s
+          infer() {
+            kubectl -n kubellm-ops port-forward service/gateway 18080:8000 > "$RUNNER_TEMP/kubellm-port.log" 2>&1 &
+            local forward=$!
+            local response
+            if ! response="$(curl -sf --retry-connrefused --retry 8 --retry-delay 1 --max-time 3 \
+                -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"ci smoke"}]}' \
+                http://127.0.0.1:18080/v1/chat/completions)"; then
+              kill "$forward"
+              return 1
+            fi
+            kill "$forward"
+            wait "$forward" || true
+            jq -e '.choices[0].message.content | contains("ci smoke")' <<< "$response"
+          }
+          infer
+          old="$(kubectl -n kubellm-ops get pods -l app=gateway -o jsonpath='{.items[0].metadata.name}')"
+          started=$(date +%s)
+          kubectl -n kubellm-ops delete "pod/$old" --timeout=90s
+          kubectl -n kubellm-ops rollout status deployment/gateway --timeout=120s
+          infer
+          echo "KIND_MOCK_RECOVERY_S $(( $(date +%s) - started ))"

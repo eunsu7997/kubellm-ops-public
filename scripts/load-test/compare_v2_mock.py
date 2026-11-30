@@ -47,12 +47,16 @@ def verify_csv(path, summary, planned):
     if any(row["status_code"] != "200" or not row["ttft_s"] or not row["completion_tokens"] for row in accepted):
         raise RuntimeError("a successful request lacks status, generated data or usage")
     within = sum(float(row["ttft_s"]) <= SLO_TTFT and float(row["e2e_s"]) <= SLO_E2E for row in accepted)
-    elapsed = summary["measurement_window_s"]
+    # Include draining time. Dividing all completions by the arrival window overstates throughput.
+    plan = summary["plan"]
+    last_end = max(float(row["send_offset_s"]) + float(row["e2e_s"] or 0) for row in measurement)
+    elapsed = max(plan["duration_s"], last_end) - plan["warmup_s"]
     return {
         "scheduled": len(measurement),
         "success": len(accepted),
         "rejected": sum(row["status_code"] == "429" for row in measurement),
         "slo_met": within,
+        "wall_with_drain_s": elapsed,
         "rps": len(accepted) / elapsed,
         "mock_tokens_per_s": sum(int(row["completion_tokens"]) for row in accepted) / elapsed,
         "tpot_p50_s": statistics.median(float(row["tpot_s"]) for row in accepted) if accepted else None,
